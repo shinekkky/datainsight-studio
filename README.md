@@ -1,8 +1,26 @@
 # DataInsight-Agent
 
+> 本地生活平台 SQL Agent：从手写 SQL 到 LLM Tool/Function Calling 自动生成 SQL，含 RAG 注入、MCP server、评测集。理解 SQL Agent 怎么工作。
+
+![Python](https://img.shields.io/badge/python-3.10+-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688)
+![SQLite](https://img.shields.io/badge/DB-SQLite-003B57)
+![Tests](https://img.shields.io/badge/tests-12%20passed-brightgreen)
+![LLM](https://img.shields.io/badge/LLM-Tool%20Calling-6b4fbb)
+
 一个从「手写 SQL」到「LLM 自动生成 SQL」的 SQL Agent 项目。本地生活平台场景（日期/城市/品类/曝光/点击/订单/GMV），
 把「数据 → SQLite → SQL → 取回结果 → 组成回答」这条链路真正跑通，并用两种方式实现「SQL 从哪来」：
-手写规则、与 LLM Tool/Function Calling。配套 RAG 注入、MCP server、评测集。
+手写规则、与 LLM Tool/Function Calling。
+
+## 特性
+
+- **两版对比** —— v1 手写 SQL（不接 AI）与 v2 LLM 自动生成 SQL，共享同一条执行链路，可切换对比
+- **Tool / Function Calling** —— LLM 经 `run_sql` 工具调 SQLite，完整 agent 循环，trace 透明可见
+- **RAG** —— 生成 SQL 前检索「表结构 + 业务术语」注入 prompt，提升准确率
+- **MCP server** —— 把 SQL 能力暴露成标准 MCP 工具，任意 MCP 客户端可调用
+- **评测集** —— 问题→期望结果，v1 免 key 可跑，`--llm` 跑 LLM 正确率
+- **安全基线** —— SQL 执行层只放行只读 SELECT，DDL/DML 一律拒绝（有测试覆盖）
+- **全栈** —— FastAPI 后端 + 原生前端，浏览器里看完整链路
 
 ## 两个版本，共享同一条执行链路
 
