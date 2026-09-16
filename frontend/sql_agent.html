@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DataInsight-Agent · 本地生活 SQL Agent</title>
+    <style>
+      :root {
+        --bg: #f6f7f9; --panel: #ffffff; --ink: #1f2933; --muted: #657487;
+        --line: #d9e0e7; --accent: #0f8b8d; --good: #177245; --soft: #e9f5f5;
+        --llm: #6b4fbb; --llm-soft: #f0eaf8;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--ink);
+        font-family: Inter, "Segoe UI", "Microsoft YaHei", Arial, sans-serif; }
+      header { background: #fff; border-bottom: 1px solid var(--line); padding: 24px 32px 20px; }
+      .shell { max-width: 1080px; margin: 0 auto; }
+      .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+      h1 { margin: 0; font-size: clamp(22px, 3.4vw, 30px); }
+      .subtitle { color: var(--muted); margin: 8px 0 0; line-height: 1.6; max-width: 760px; }
+      nav a { color: var(--accent); font-weight: 700; text-decoration: none; }
+      main { padding: 28px 32px 48px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 18px; }
+      h2 { margin: 0 0 14px; font-size: 18px; }
+      .label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+      .askbar { display: flex; gap: 10px; }
+      .askbar input { flex: 1; padding: 11px 14px; border: 1px solid var(--line); border-radius: 8px; font-size: 15px; font-family: inherit; }
+      .askbar button { padding: 11px 20px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 700; font-size: 15px; cursor: pointer; }
+      .askbar button:hover { opacity: 0.92; }
+      .askbar button:disabled { background: #b9c4cf; cursor: not-allowed; }
+      .modes { display: flex; gap: 8px; margin: 14px 0 0; flex-wrap: wrap; align-items: center; }
+      .mode { padding: 6px 14px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; font-weight: 700; cursor: pointer; background: #fff; color: var(--muted); }
+      .mode.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+      .mode.llm.active { background: var(--llm); border-color: var(--llm); }
+      pre { background: #0f1b24; color: #d6e6e6; padding: 16px; border-radius: 8px; overflow-x: auto; font-size: 13.5px; line-height: 1.6; margin: 0; }
+      table { width: 100%; border-collapse: collapse; font-size: 14px; }
+      th, td { padding: 10px; border-bottom: 1px solid var(--line); text-align: left; }
+      th { color: var(--muted); background: #fbfcfd; font-weight: 700; }
+      tr:last-child td { border-bottom: 0; }
+      .answer { background: var(--soft); border-left: 4px solid var(--accent); padding: 16px 18px; border-radius: 0 8px 8px 0; font-size: 16px; line-height: 1.6; }
+      .answer.llm { background: var(--llm-soft); border-left-color: var(--llm); }
+      .hint { color: var(--muted); font-size: 13px; }
+      .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; background: #eef2f6; color: #415366; font-size: 12px; font-weight: 700; }
+      .pill.llm { background: var(--llm-soft); color: var(--llm); }
+      .step { border-left: 3px solid var(--line); padding: 10px 0 10px 16px; margin-bottom: 12px; }
+      .step:last-child { margin-bottom: 0; }
+      .step .label { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
+      .num { display: inline-flex; width: 22px; height: 22px; border-radius: 999px; background: var(--llm); color: #fff; font-size: 12px; font-weight: 800; align-items: center; justify-content: center; }
+      .step pre { margin-top: 8px; }
+      .meta { color: var(--muted); font-size: 12px; margin-top: 6px; }
+      .err { color: #b42318; font-weight: 700; }
+      .schema { font-size: 13px; color: var(--muted); }
+      .schema code { background: #eef2f6; padding: 2px 6px; border-radius: 4px; color: #1f2933; }
+      @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="shell topbar">
+        <div>
+          <h1>DataInsight-Agent · 本地生活 SQL Agent</h1>
+          <p class="subtitle">
+            两种模式对比：手写 SQL（v1，不接 AI）与 LLM 自动生成 SQL（v2，Tool/Function Calling）。
+            透明展示 问题→SQL→执行→回答 全链路。第二版把「SQL 从哪来」交给 LLM，其余链路不变。
+          </p>
+        </div>
+        <nav><a href="/ecommerce">电商经营诊断 Agent →</a></nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="shell">
+        <div class="card">
+          <div class="label">你的问题</div>
+          <div class="askbar">
+            <input id="question" value="最近天津哪个品类的 GMV 最高？" />
+            <button id="runBtn" onclick="ask()">运行</button>
+          </div>
+          <div class="modes">
+            <span class="hint" style="margin-right:4px">模式：</span>
+            <span class="mode active" data-mode="v1" onclick="setMode('v1')">v1 手写 SQL</span>
+            <span class="mode llm" data-mode="llm" onclick="setMode('llm')">v2 LLM</span>
+          </div>
+          <div class="hint" style="margin-top:10px">
+            试试：「最近北京哪个品类 GMV 最高？」、「哪个城市的 GMV 最高？」（v2 才支持）
+          </div>
+        </div>
+
+        <div id="resultArea"></div>
+
+        <div class="card">
+          <h2>数据库结构</h2>
+          <div id="schema" class="schema">加载中...</div>
+        </div>
+      </div>
+    </main>
+
+    <script>
+      let MODE = "v1";
+      const money = (v) => new Intl.NumberFormat("zh-CN", {
+        style: "currency", currency: "CNY", maximumFractionDigits: 2
+      }).format(v);
+      const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+
+      function setMode(m) {
+        MODE = m;
+        document.querySelectorAll(".mode").forEach((el) =>
+          el.classList.toggle("active", el.dataset.mode === m));
+      }
+
+      function renderSchema(cols) {
+        document.querySelector("#schema").innerHTML = cols.length
+          ? cols.map((c) => `<code>${esc(c.name)}</code> ${esc(c.type)}${c.pk ? " (主键)" : ""}`).join("，")
+          : "无法读取 schema";
+      }
+
+      function renderV1(data) {
+        const pill = data.intent ? `<span class="pill">${esc(data.intent)}</span>` : "";
+        const rowsHtml = (!data.rows || !data.rows.length) ? '<div class="hint">0 行结果</div>' : (() => {
+          const keys = Object.keys(data.rows[0]);
+          return `<div style="overflow-x:auto"><table><thead><tr>${keys.map((k) => `<th>${esc(k)}</th>`).join("")}</tr></thead>
+            <tbody>${data.rows.map((r) => `<tr>${keys.map((k) => `<td>${k === "total_gmv" ? money(r[k]) : esc(r[k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        })();
+        return `
+          <div class="card"><div class="label">① 自然语言问题</div><div>${esc(data.question)}</div></div>
+          <div class="card"><div class="label">② 生成的 SQL ${pill}</div><pre>${esc(data.sql || "-- 不支持的问题")}</pre>
+            <div class="meta">${data.params && data.params.length ? "参数：" + data.params.map((p, i) => `第${i + 1}=${esc(p)}`).join("，") : ""}</div></div>
+          <div class="card"><div class="label">③ SQL 在 SQLite 上执行的结果</div>${rowsHtml}</div>
+          <div class="card"><div class="label">④ Agent 的回答</div><div class="answer">${esc(data.answer)}</div></div>`;
+      }
+
+      function renderLLM(data) {
+        if (data.error) {
+          return `<div class="card"><div class="err">⚠ ${esc(data.error)}</div></div>`;
+        }
+        const stepsHtml = (data.steps || []).map((s) => {
+          const calls = (s.tool_uses || []).map((tu, i) => {
+            const tr = (s.tool_results || [])[i] || {};
+            const sql = (tu.input || {}).sql || "";
+            return `<div class="step"><div class="label"><span class="num">${s.step + 1}</span> 调用工具 <span class="pill llm">${esc(tu.name)}</span></div>
+              <pre>${esc(sql)}</pre>
+              <div class="meta">返回 ${tr.row_count ?? 0} 行${tr.result ? `（前 120 字符：${esc(tr.result.slice(0, 120))}…）` : ""}</div></div>`;
+          }).join("");
+          const text = s.assistant_text ? `<div class="hint">${esc(s.assistant_text)}</div>` : "";
+          return calls ? `${text}${calls}` : `<div class="step"><div class="label"><span class="num">${s.step + 1}</span> 最终回答</div><div class="hint">${esc(s.assistant_text)}</div></div>`;
+        }).join("");
+        const rowsHtml = (!data.rows || !data.rows.length) ? '<div class="hint">0 行</div>' : (() => {
+          const keys = Object.keys(data.rows[0]);
+          return `<div style="overflow-x:auto"><table><thead><tr>${keys.map((k) => `<th>${esc(k)}</th>`).join("")}</tr></thead>
+            <tbody>${data.rows.map((r) => `<tr>${keys.map((k) => `<td>${/gmv|total_gmv|revenue/.test(k) ? money(r[k]) : esc(r[k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        })();
+        const u = data.usage || {};
+        return `
+          <div class="card"><div class="label">① 自然语言问题 <span class="pill llm">${esc(data.model)}</span></div><div>${esc(data.question)}</div></div>
+          <div class="card"><div class="label">② LLM 工具调用 trace（Tool / Function Calling）</div>${stepsHtml || '<div class="hint">无工具调用</div>'}</div>
+          <div class="card"><div class="label">③ 最后一条 SQL 的执行结果</div>${rowsHtml}</div>
+          <div class="card"><div class="label">④ LLM 的最终回答</div><div class="answer llm">${esc(data.answer)}</div>
+            <div class="meta">tokens：输入 ${u.input_tokens ?? 0} / 输出 ${u.output_tokens ?? 0} / 缓存读 ${u.cache_read_input_tokens ?? 0}</div></div>`;
+      }
+
+      async function ask() {
+        const question = document.querySelector("#question").value.trim();
+        const btn = document.querySelector("#runBtn");
+        const area = document.querySelector("#resultArea");
+        btn.disabled = true; area.innerHTML = '<div class="card"><div class="hint">运行中…</div></div>';
+        const url = MODE === "llm"
+          ? `/api/sql-agent/llm?question=${encodeURIComponent(question)}`
+          : `/api/sql-agent/query?question=${encodeURIComponent(question)}`;
+        try {
+          const res = await fetch(url);
+          const data = await res.json();
+          area.innerHTML = MODE === "llm" ? renderLLM(data) : renderV1(data);
+        } catch (e) {
+          area.innerHTML = `<div class="card"><div class="err">请求失败：${esc(e.message)}</div></div>`;
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      async function loadSchema() {
+        try {
+          const res = await fetch("/api/sql-agent/schema");
+          const data = await res.json();
+          renderSchema(data.columns || []);
+        } catch (e) {
+          document.querySelector("#schema").textContent = `加载失败：${e.message}`;
+        }
+      }
+
+      loadSchema();
+      ask();
+    </script>
+  </body>
+</html>
