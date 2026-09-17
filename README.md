@@ -20,6 +20,7 @@
 - **MCP server** —— 把 SQL 能力暴露成标准 MCP 工具，任意 MCP 客户端可调用
 - **评测集** —— 问题→期望结果，v1 免 key 可跑，`--llm` 跑 LLM 正确率
 - **安全基线** —— SQL 执行层只放行只读 SELECT，DDL/DML 一律拒绝（有测试覆盖）
+- **通用数据上传** —— 上传任意 CSV 自动建表+列类型推断，LLM 经动态 schema 分析任意数据（多表共存、可跨表 JOIN）
 - **全栈** —— FastAPI 后端 + 原生前端，浏览器里看完整链路
 
 ## 两个版本，共享同一条执行链路
@@ -63,6 +64,23 @@ ORDER BY total_gmv DESC;
 提升生成准确率。单表场景下检索简单，但完整演示了 RAG 核心：知识库 → 检索相关片段 → 拼进提示词。
 换复杂 schema 时把这里换成向量检索/SQL 示例库即可，agent 侧代码不变。
 
+## 通用数据上传（分析任意 CSV）
+
+[backend/database/upload.py](backend/database/upload.py) 支持上传任意 CSV：自动做**列类型推断**（int/float/日期）、
+动态建表、灌数，并把元信息登记进 `_meta_tables`。上传的表与内置 `daily_metrics` 共存，LLM 经动态 schema
+（[rag/knowledge.py](rag/knowledge.py) 的 `build_dynamic_schema_context`）即可跨表 JOIN 分析。
+
+上传数据只走 v2 LLM（v1 手写规则是写死针对本地生活平台的）；`execute_query`、agent 循环、只读安全基线**零改动**——
+通用化只发生在"让 LLM 看到动态多表 schema"这一层。前端顶部有数据管理区，选 CSV 上传即可。
+
+```
+POST   /api/data/upload              # 上传 CSV，自动建表
+GET    /api/data/tables              # 列出内置 + 上传表
+GET    /api/data/schema?table=...    # 单表结构
+DELETE /api/data/tables/{name}       # 删除上传表
+POST   /api/data/scrape              # 爬取采集（待开发占位）
+```
+
 ## MCP server
 
 [backend/mcp/server.py](backend/mcp/server.py) 把 SQL 查询能力暴露成标准 MCP 工具：
@@ -97,7 +115,7 @@ backend/
 ├── agents/               # ecommerce_ops.py · sql_agent.py(v1) · llm_sql_agent.py(v2)
 ├── tools/sql_executor.py # 在 SQLite 上执行只读 SQL 的唯一入口
 ├── skills/               # 具名查询能力，如 top_category_by_gmv(city)
-├── database/             # connection · schema.sql · seed
+├── database/             # connection · schema.sql · seed · upload(通用CSV上传)
 ├── mcp/server.py         # MCP server
 └── services/data_loader.py
 frontend/                 # sql_agent.html(v1/v2 切换) · ecommerce.html
@@ -142,6 +160,11 @@ GET /api/sql-agent/llm?question=...     # v2 LLM（需 key）
 GET /api/sql-agent/schema
 GET /api/dashboard                       # 电商运营诊断
 GET /api/report                           # 电商周报文本
+POST /api/data/upload                     # 上传 CSV，自动建表
+GET  /api/data/tables                     # 内置 + 上传表列表
+GET  /api/data/schema?table=...           # 单表结构
+DELETE /api/data/tables/{name}            # 删除上传表
+POST /api/data/scrape                     # 爬取采集（待开发）
 ```
 
 ## 测试
