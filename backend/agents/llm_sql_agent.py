@@ -24,7 +24,8 @@ DEFAULT_MODEL = "claude-opus-5"
 RUN_SQL_TOOL: dict[str, Any] = {
     "name": "run_sql",
     "description": (
-        "在本地生活平台的 SQLite 数据库上执行只读 SELECT 查询，返回结果行（JSON）。"
+        "在 SQLite 数据库上执行只读 SELECT 查询，返回结果行（JSON）。"
+        "可能有多张表（内置 daily_metrics 与用户上传的表，表名见 system 上下文），可跨表 JOIN。"
         "只允许 SELECT，禁止任何写操作。"
     ),
     "input_schema": {
@@ -40,15 +41,17 @@ RUN_SQL_TOOL: dict[str, Any] = {
     },
 }
 
-SYSTEM_PROMPT_TEMPLATE = """你是一个本地生活平台数据查询 SQL Agent。
+SYSTEM_PROMPT_TEMPLATE = """你是一个数据查询 SQL Agent。
 
-你的任务：把用户的自然语言问题翻译成 SQL，用 run_sql 工具在 SQLite 上执行，然后基于返回结果用中文回答用户。
+数据库里可能有内置表（本地生活平台 daily_metrics）和用户上传的任意数据表。你的任务：
+把用户的自然语言问题翻译成 SQL，用 run_sql 工具在 SQLite 上执行，然后基于返回结果用中文回答用户。
 
 规则：
 1. 只能用 run_sql 工具，且只能执行只读 SELECT。
 2. 一次调用一个查询；拿到结果后直接基于真实数据回答，不要编造数字。
-3. 回答要简洁、给出具体数值，例如「天津 GMV 最高的品类是酒店，合计 ¥332,800」。
-4. 如果一次查询不够，可以多轮调用工具。
+3. 回答要简洁、给出具体数值，例如「GMV 最高的是酒店，合计 ¥332,800」。
+4. 如果一次查询不够，可以多轮调用工具，也可以跨表 JOIN。
+5. 上下文里给出了所有可用表的表名和列结构，SQL 里用上下文给出的表名。
 
 {context}"""
 

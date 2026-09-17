@@ -73,15 +73,49 @@ def retrieve_context(question: str) -> dict[str, Any]:
     """按关键词检索相关业务术语，返回要注入 prompt 的上下文。
 
     返回：
-      - schema：表结构文档（总是带上，单表必备）
-      - glossary：命中的术语条目列表
+      - schema：表结构文档（动态，覆盖内置表 + 所有上传表）
+      - glossary：命中的术语条目（仅对内置本地生活平台术语有意义）
     """
     matched = []
     q = question or ""
     for entry in GLOSSARY:
         if any(kw in q for kw in entry["keywords"]):
             matched.append(entry)
-    return {"schema": SCHEMA_DOC, "glossary": matched}
+    return {"schema": build_dynamic_schema_context(), "glossary": matched}
+
+
+def build_dynamic_schema_context() -> str:
+    """遍历所有可查表（内置 + 上传），拼成多表 schema 文档。
+
+    这是通用化的关键：上传任意 CSV 后，LLM 经这段上下文就能知道有哪些表、
+    每张表的列和类型，从而生成正确的 SQL。agent 循环与 execute_query 都不动。
+    """
+    try:
+        from backend.database.upload import list_tables
+
+        tables = list_tables()
+    except Exception:
+        return SCHEMA_DOC  # 数据层不可用时退回写死的内置表文档
+
+    lines: list[str] = []
+    for t in tables:
+        cols = t.get("columns", [])
+        col_descs = []
+        for c in cols:
+            name = c.get("name", "")
+            ctype = c.get("type", "TEXT")
+            # 上传表推断出的 date_format / 内置表无此字段
+            if c.get("date_format"):
+                col_descs.append(f"{name} {ctype}（日期，格式 {c['date_format']}）")
+            else:
+                col_descs.append(f"{name} {ctype}")
+        src = t.get("source") == "builtin" and "（内置）" or ""
+        lines.append(f"表名：{t['table_name']}{src}　显示名：{t.get('display_name', '')}")
+        lines.append(f"字段：{', '.join(col_descs)}")
+        if t.get("row_count") is not None:
+            lines.append(f"行数：{t['row_count']}")
+        lines.append("")
+    return "\n".join(lines).strip() or SCHEMA_DOC
 
 
 def build_prompt_context(question: str) -> str:

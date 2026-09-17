@@ -3,16 +3,18 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
+import os
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.agents.ecommerce_ops import EcommerceOpsAgent
 from backend.agents.llm_sql_agent import LlmSqlAgent
 from backend.agents.sql_agent import SUPPORTED_INTENTS, SqlAgent
 from backend.database.connection import init_db
+from backend.database.upload import drop_table, get_table_schema, ingest_csv, list_tables
 from backend.services.data_loader import load_data
 from backend.tools.sql_executor import get_schema
 
@@ -97,6 +99,60 @@ def sql_agent_llm(question: str = Query(..., description="自然语言问题")) 
             "answer": "",
         }
     return agent.answer(question)
+
+
+# ---- 数据管理：上传 / 列表 / schema / 删除 / 爬取占位 ----
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10MB
+
+
+@app.post("/api/data/upload")
+async def data_upload(file: UploadFile = File(...)) -> JSONResponse:
+    """上传任意 CSV，自动建表灌数。同名覆盖。"""
+    name = os.path.basename(file.filename or "")
+    if not name.lower().endswith(".csv"):
+        return JSONResponse(
+            status_code=400, content={"error": "只支持 .csv 文件"}
+        )
+    content = await file.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        return JSONResponse(
+            status_code=413, content={"error": f"文件超过 {MAX_UPLOAD_BYTES // 1024 // 1024}MB 限制"}
+        )
+    try:
+        info = ingest_csv(name, content)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    return JSONResponse(content=info)
+
+
+@app.get("/api/data/tables")
+def data_tables() -> dict:
+    return {"tables": list_tables()}
+
+
+@app.get("/api/data/schema")
+def data_schema(table: str = Query(..., description="表名")) -> dict:
+    cols = get_table_schema(table)
+    if cols is None:
+        return JSONResponse(status_code=404, content={"error": f"表 {table} 不存在"})
+    return {"table": table, "columns": cols}
+
+
+@app.delete("/api/data/tables/{name}")
+def data_delete(name: str) -> dict:
+    ok = drop_table(name)
+    if not ok:
+        return JSONResponse(status_code=404, content={"error": f"表 {name} 不存在"})
+    return {"deleted": name}
+
+
+@app.post("/api/data/scrape")
+def data_scrape() -> JSONResponse:
+    """爬取采集功能占位——待开发。"""
+    return JSONResponse(
+        status_code=501,
+        content={"status": "not_implemented", "error": "爬取采集功能待开发"},
+    )
 
 
 # ---- 前端页面 ----

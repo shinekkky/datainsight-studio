@@ -71,6 +71,19 @@
     <main>
       <div class="shell">
         <div class="card">
+          <h2>数据管理（上传任意 CSV 即可分析）</h2>
+          <div class="askbar">
+            <input id="csvFile" type="file" accept=".csv" style="flex:1" />
+            <button id="uploadBtn" onclick="uploadCsv()">上传</button>
+            <button id="scrapeBtn" disabled title="待开发" style="background:#b9c4cf">爬取采集</button>
+          </div>
+          <div class="hint" style="margin-top:8px">
+            上传任意 CSV，系统自动建表，LLM 即可基于其结构生成 SQL 分析（多表共存、可跨表 JOIN）。内置 daily_metrics 可切 v1/v2，上传表只走 v2 LLM。
+          </div>
+          <div id="tableList" class="hint" style="margin-top:10px">加载中...</div>
+        </div>
+
+        <div class="card">
           <div class="label">你的问题</div>
           <div class="askbar">
             <input id="question" value="最近天津哪个品类的 GMV 最高？" />
@@ -82,7 +95,7 @@
             <span class="mode llm" data-mode="llm" onclick="setMode('llm')">v2 LLM</span>
           </div>
           <div class="hint" style="margin-top:10px">
-            试试：「最近北京哪个品类 GMV 最高？」、「哪个城市的 GMV 最高？」（v2 才支持）
+            试试：「最近北京哪个品类 GMV 最高？」、「哪个城市的 GMV 最高？」（v2 才支持）。上传新表后用 v2 直接问任意问题。
           </div>
         </div>
 
@@ -187,7 +200,57 @@
         }
       }
 
+      function renderTables(tables) {
+        const el = document.querySelector("#tableList");
+        if (!tables || !tables.length) { el.textContent = "无可用表"; return; }
+        el.innerHTML = tables.map((t) => {
+          const cols = (t.columns || []).map((c) => esc(c.name)).join("，");
+          const src = t.source === "builtin"
+            ? '<span class="pill">内置</span>'
+            : `<span class="pill llm">上传</span>` +
+              (t.row_count != null ? ` <span class="meta">${t.row_count} 行</span>` : "") +
+              ` <button onclick="delTable('${esc(t.display_name)}')" style="padding:2px 8px;font-size:12px;border:1px solid var(--line);border-radius:6px;background:#fff;cursor:pointer">删除</button>`;
+          return `<div style="margin-bottom:6px">${src} <code>${esc(t.table_name)}</code>（${esc(t.display_name)}）<span class="meta">${cols}</span></div>`;
+        }).join("");
+      }
+
+      async function loadTables() {
+        try {
+          const res = await fetch("/api/data/tables");
+          const data = await res.json();
+          renderTables(data.tables || []);
+        } catch (e) {
+          document.querySelector("#tableList").textContent = `加载失败：${e.message}`;
+        }
+      }
+
+      async function uploadCsv() {
+        const input = document.querySelector("#csvFile");
+        const btn = document.querySelector("#uploadBtn");
+        if (!input.files.length) { alert("请先选择 CSV 文件"); return; }
+        btn.disabled = true; btn.textContent = "上传中...";
+        const fd = new FormData();
+        fd.append("file", input.files[0]);
+        try {
+          const res = await fetch("/api/data/upload", { method: "POST", body: fd });
+          const data = await res.json();
+          if (!res.ok) { alert("上传失败：" + (data.error || res.status)); }
+          else { loadTables(); loadSchema(); alert(`已建表 ${data.table_name}（${data.row_count} 行）`); }
+        } catch (e) {
+          alert("上传失败：" + e.message);
+        } finally {
+          btn.disabled = false; btn.textContent = "上传";
+        }
+      }
+
+      async function delTable(displayName) {
+        if (!confirm(`删除表「${displayName}」？`)) return;
+        await fetch(`/api/data/tables/${encodeURIComponent(displayName)}`, { method: "DELETE" });
+        loadTables(); loadSchema();
+      }
+
       loadSchema();
+      loadTables();
       ask();
     </script>
   </body>
