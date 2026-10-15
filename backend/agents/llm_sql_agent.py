@@ -6,7 +6,13 @@ from typing import Any
 
 import anthropic
 
-from backend.tools.sql_executor import UnsafeQueryError, execute_query
+from backend.agents.base import AgentResponse
+from backend.tools.sql_executor import (
+    DEFAULT_MAX_ROWS,
+    QueryTimeoutError,
+    UnsafeQueryError,
+    run_query,
+)
 from rag.knowledge import build_prompt_context
 
 """第二版 LLM SQL Agent。
@@ -84,6 +90,7 @@ class LlmSqlAgent:
         total_input = total_output = total_cache_read = 0
         last_sql: str | None = None
         last_rows: list[dict[str, Any]] = []
+        last_truncated = False
         response: Any = None
 
         for step in range(max_steps):
@@ -117,12 +124,20 @@ class LlmSqlAgent:
                 last_sql = sql
                 row_count = 0
                 try:
-                    rows = execute_query(sql)
-                    last_rows = rows
-                    row_count = len(rows)
-                    result_str = json.dumps(rows, ensure_ascii=False)
+                    result = run_query(sql)
+                    last_rows = result.rows
+                    last_truncated = result.truncated
+                    row_count = len(result.rows)
+                    result_str = json.dumps(result.rows, ensure_ascii=False)
+                    if result.truncated:
+                        result_str += (
+                            f"\n（注意：结果超过 {DEFAULT_MAX_ROWS} 行已被截断，"
+                            f"以上只是前 {DEFAULT_MAX_ROWS} 行。如需精确答案请改用聚合或 LIMIT。）"
+                        )
                 except UnsafeQueryError as e:
                     result_str = f"查询被拒绝（非只读）：{e}"
+                except QueryTimeoutError as e:
+                    result_str = f"查询超时被中断：{e}"
                 except Exception as e:  # noqa: BLE001 - 把 SQL 错误回喂给 LLM 自我纠正
                     result_str = f"执行出错：{e}"
                 tool_results.append({"sql": sql, "result": result_str, "row_count": row_count})
@@ -149,17 +164,18 @@ class LlmSqlAgent:
                 getattr(b, "text", "") for b in response.content if getattr(b, "type", "") == "text"
             )
 
-        return {
-            "question": question,
-            "mode": "llm",
-            "model": self.model,
-            "steps": trace,
-            "sql": last_sql,
-            "rows": last_rows,
-            "answer": final_text or "（agent 未给出文本回答）",
-            "usage": {
+        return AgentResponse(
+            question=question,
+            mode="llm",
+            model=self.model,
+            steps=trace,
+            sql=last_sql,
+            rows=last_rows,
+            truncated=last_truncated,
+            answer=final_text or "（agent 未给出文本回答）",
+            usage={
                 "input_tokens": total_input,
                 "output_tokens": total_output,
                 "cache_read_input_tokens": total_cache_read,
             },
-        }
+        ).to_dict()

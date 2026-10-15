@@ -1,72 +1,45 @@
 from __future__ import annotations
 
-import re
 from typing import Any
 
-from backend.skills.local_life_skills import SKILL_REGISTRY, top_category_by_gmv
-from backend.tools.sql_executor import execute_query
-
-
-# 第一版：用关键词规则把自然语言问题映射到 skill（即「SQL 从哪来」这步是手写规则）。
-# 第二版：把这一步换成 LLM 生成 SQL，其余链路（executor + 组回答）保持不变。
-_QUESTION_PATTERNS = [
-    # 「最近天津哪个品类的 GMV 最高？」
-    (
-        re.compile(r"哪个品类.*GMV\s*最高|GMV.*最高的品类|哪个品类.*最高"),
-        lambda q: top_category_by_gmv(_extract_city(q, default="天津")),
-    ),
-]
-
-
-def _extract_city(question: str, default: str = "天津") -> str:
-    cities = ("天津", "北京", "上海", "广州")
-    for city in cities:
-        if city in question:
-            return city
-    return default
+from backend.agents.base import AgentResponse
+from backend.skills.local_life_skills import SKILL_REGISTRY, match_skill
+from backend.tools.sql_executor import run_query
 
 
 class SqlAgent:
-    """第一版 SQL Agent：问题 →（手写规则）→ SQL → SQLite 执行 → 组回答。
+    """第一版 SQL Agent：问题 →（skill 注册表派发）→ SQL → SQLite 执行 → 组回答。
 
-    设计目标是让「SQL 从哪来」成为唯一可替换点：第一版是规则匹配 + skill 模板，
-    第二版把同一处换成 LLM 即可，execute_query 与组回答逻辑不动。
+    设计目标是让「SQL 从哪来」成为唯一可替换点：第一版由 SKILL_REGISTRY 里
+    各 skill 自带的问题模式派发到参数化 SQL 模板，第二版把同一处换成 LLM 即可，
+    run_query 与组回答逻辑不动。新增 v1 能力 = 在 skills 里注册一个新 skill。
     """
-
-    def __init__(self) -> None:
-        self._patterns = _QUESTION_PATTERNS
 
     def answer(self, question: str) -> dict[str, Any]:
         question = (question or "").strip()
-        skill = self._match_skill(question)
+        skill = match_skill(question)
 
         if skill is None:
-            return {
-                "question": question,
-                "intent": None,
-                "sql": None,
-                "params": [],
-                "rows": [],
-                "answer": "抱歉，第一版只支持「最近某城市哪个品类的 GMV 最高」这类问题。",
-            }
+            supported = "、".join(s.description for s in SKILL_REGISTRY.values())
+            return AgentResponse(
+                question=question,
+                mode="v1",
+                answer=f"抱歉，第一版只支持这些问题：{supported}",
+            ).to_dict()
 
-        rows = execute_query(skill["sql"], skill["params"])
-        answer_text = self._compose_answer(question, skill, rows)
+        result = run_query(skill["sql"], skill["params"])
+        answer_text = self._compose_answer(question, skill, result.rows)
 
-        return {
-            "question": question,
-            "intent": skill["intent"],
-            "sql": skill["sql"],
-            "params": list(skill["params"]),
-            "rows": rows,
-            "answer": answer_text,
-        }
-
-    def _match_skill(self, question: str) -> dict[str, Any] | None:
-        for pattern, builder in self._patterns:
-            if pattern.search(question):
-                return builder(question)
-        return None
+        return AgentResponse(
+            question=question,
+            mode="v1",
+            intent=skill["intent"],
+            sql=skill["sql"],
+            params=list(skill["params"]),
+            rows=result.rows,
+            truncated=result.truncated,
+            answer=answer_text,
+        ).to_dict()
 
     def _compose_answer(
         self, question: str, skill: dict[str, Any], rows: list[dict[str, Any]]

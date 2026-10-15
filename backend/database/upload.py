@@ -22,6 +22,19 @@ SQL 引用上传表时一律用双引号包表名，避免非 ASCII / 关键字�
 
 _META_TABLE = "_meta_tables"  # 记录上传表的元信息，与数据表同库
 
+# 内置业务表：表名 → 显示名。业务/电商表由 seed_business / seed_ecommerce 生成
+BUILTIN_TABLES = (
+    ("daily_metrics", "本地生活每日指标"),
+    ("users", "用户（含实验分组）"),
+    ("shops", "商家"),
+    ("user_orders", "订单明细"),
+    ("products", "电商商品"),
+    ("orders", "电商订单"),
+    ("traffic", "电商流量"),
+    ("ads", "电商广告"),
+    ("reviews", "电商评价"),
+)
+
 
 # ---- 列类型推断 ----
 _DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S")
@@ -177,16 +190,17 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> list[dict[str, 
 
 
 def list_tables() -> list[dict[str, Any]]:
-    """返回所有可查表：内置 daily_metrics + 上传表。"""
+    """返回所有可查表：内置业务表 + 上传表。"""
     conn = get_connection()
     try:
         result: list[dict[str, Any]] = [
             {
-                "display_name": "daily_metrics（内置）",
-                "table_name": "daily_metrics",
+                "display_name": f"{label}（内置）",
+                "table_name": name,
                 "source": "builtin",
-                "columns": _table_columns(conn, "daily_metrics"),
+                "columns": _table_columns(conn, name),
             }
+            for name, label in BUILTIN_TABLES
         ]
         try:
             rows = conn.execute(

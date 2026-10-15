@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DataInsight-Agent · 经营分析</title>
+    <style>
+      :root {
+        --bg: #f6f7f9; --panel: #fff; --ink: #1f2933; --muted: #657487;
+        --line: #d9e0e7; --accent: #0f8b8d; --good: #177245; --bad: #b42318;
+        --soft: #e9f5f5; --warn: #f5f0e6; --llm: #6b4fbb;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--ink);
+        font-family: Inter, "Segoe UI", "Microsoft YaHei", Arial, sans-serif; }
+      header { background: #fff; border-bottom: 1px solid var(--line); padding: 24px 32px 20px; }
+      .shell { max-width: 1080px; margin: 0 auto; }
+      .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+      h1 { margin: 0; font-size: clamp(22px, 3.4vw, 30px); }
+      .subtitle { color: var(--muted); margin: 8px 0 0; line-height: 1.6; max-width: 760px; }
+      nav a { color: var(--accent); font-weight: 700; text-decoration: none; margin-left: 14px; }
+      main { padding: 28px 32px 48px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 18px; }
+      h2 { margin: 0 0 14px; font-size: 18px; }
+      .label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+      .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+      select, button { padding: 9px 16px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; color: var(--ink); cursor: pointer; }
+      button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }
+      button.primary:hover { opacity: 0.92; }
+      button:disabled { background: #b9c4cf; cursor: not-allowed; }
+      table { width: 100%; border-collapse: collapse; font-size: 14px; }
+      th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; }
+      th { color: var(--muted); background: #fbfcfd; font-weight: 700; }
+      tr:last-child td { border-bottom: 0; }
+      .answer { background: var(--soft); border-left: 4px solid var(--accent); padding: 14px 16px; border-radius: 0 8px 8px 0; font-size: 15px; line-height: 1.6; white-space: pre-line; margin-top: 12px; }
+      .hint { color: var(--muted); font-size: 13px; }
+      .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; background: #eef2f6; color: #415366; font-size: 12px; font-weight: 700; }
+      .pill.good { background: #e2f4ea; color: var(--good); }
+      .pill.bad { background: #fde8e6; color: var(--bad); }
+      .num { text-align: right; font-variant-numeric: tabular-nums; }
+      .stat { display: inline-block; padding: 12px 16px; background: #fbfcfd; border: 1px solid var(--line); border-radius: 8px; margin-right: 10px; margin-bottom: 10px; }
+      .stat b { display: block; font-size: 20px; margin-top: 4px; }
+      @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="shell topbar">
+        <div>
+          <h1>DataInsight-Agent · 经营分析</h1>
+          <p class="subtitle">
+            把「数据查出来」升级成「数据分析清楚」：异动诊断与贡献度拆解、用户/商家分层、A/B 实验分析，
+            以及 AI 评测工作台与可追溯的分析历史。结论可验证——贡献度之和恒等于总变化。
+          </p>
+        </div>
+        <nav>
+          <a href="/">SQL Agent →</a>
+          <a href="/ecommerce">电商诊断 →</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="shell">
+        <!-- 异动诊断 -->
+        <div class="card">
+          <h2>经营异动诊断（指标 → 贡献维度 → 证据）</h2>
+          <div class="row">
+            <select id="metric">
+              <option value="gmv">GMV</option>
+              <option value="orders">订单量</option>
+              <option value="clicks">点击量</option>
+              <option value="impressions">曝光量</option>
+            </select>
+            <button class="primary" id="anomalyBtn" onclick="diagnose()">诊断</button>
+          </div>
+          <div class="hint">对比「最近 3 天」与「之前 3 天」，把总变化拆解到城市、品类、城市×品类。</div>
+          <div id="anomalyOut"></div>
+        </div>
+
+        <!-- 分层 -->
+        <div class="card">
+          <h2>用户 / 商家分层</h2>
+          <div class="row">
+            <button id="userSegBtn" onclick="segmentUsers()">用户分层（GMV 分档）</button>
+            <button id="shopSegBtn" onclick="segmentShops()">商家分层（帕累托）</button>
+          </div>
+          <div id="segOut"></div>
+        </div>
+
+        <!-- A/B 实验 -->
+        <div class="card">
+          <h2>A/B 实验分析</h2>
+          <div class="row">
+            <button id="expBtn" onclick="experiment()">分析 experiment（control vs treatment）</button>
+          </div>
+          <div class="hint">对比实验组与对照组人均 GMV，用 z 检验判断差异是否显著（p &lt; 0.05）。</div>
+          <div id="expOut"></div>
+        </div>
+
+        <!-- 评测工作台 -->
+        <div class="card">
+          <h2>AI 评测工作台</h2>
+          <div class="row">
+            <button class="primary" id="evalBtn" onclick="runEval()">跑 v1 评测并落库</button>
+            <button onclick="loadEvalRuns()">刷新对比</button>
+          </div>
+          <div class="hint">结果集比对（execution accuracy）。对比不同版本的正确率 / 延迟 / token / 成本。</div>
+          <div id="evalOut"></div>
+        </div>
+
+        <!-- 分析历史 -->
+        <div class="card">
+          <h2>分析历史（可追溯）</h2>
+          <div class="row">
+            <button onclick="loadHistory()">刷新历史</button>
+            <button onclick="clearHistory()">清空</button>
+          </div>
+          <div id="historyOut" class="hint">加载中...</div>
+        </div>
+      </div>
+    </main>
+
+    <script>
+      const money = (v) => new Intl.NumberFormat("zh-CN", {
+        style: "currency", currency: "CNY", maximumFractionDigits: 0
+      }).format(v);
+      const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+      const pct = (v) => (v * 100).toFixed(1) + "%";
+
+      async function getJSON(url) {
+        const r = await fetch(url);
+        if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || r.statusText); }
+        return r.json();
+      }
+      function answerBox(text) { return `<div class="answer">${esc(text)}</div>`; }
+      function tableOf(rows, cols) {
+        if (!rows || !rows.length) return `<div class="hint">无数据</div>`;
+        const head = `<tr>${cols.map(c => `<th>${c.label}</th>`).join("")}</tr>`;
+        const body = rows.map(r => `<tr>${cols.map(c => `<td class="${c.num ? "num" : ""}">${c.fmt ? c.fmt(r) : esc(r[c.key])}</td>`).join("")}</tr>`).join("");
+        return `<table><thead>${head}</thead><tbody>${body}</tbody></table>`;
+      }
+
+      // ---- 异动诊断 ----
+      async function diagnose() {
+        const btn = document.querySelector("#anomalyBtn"); btn.disabled = true;
+        const out = document.querySelector("#anomalyOut"); out.innerHTML = `<span class="hint">诊断中...</span>`;
+        try {
+          const metric = document.querySelector("#metric").value;
+          const d = await getJSON(`/api/business/anomaly?metric=${metric}`);
+          const ch = d.change;
+          const arrow = ch.absolute >= 0 ? "↑" : "↓";
+          const stat = `
+            <div class="stat">当前周期（${d.current_period.start} ~ ${d.current_period.end}）<b>${money(d.current_period.total)}</b></div>
+            <div class="stat">基期（${d.baseline_period.start} ~ ${d.baseline_period.end}）<b>${money(d.baseline_period.total)}</b></div>
+            <div class="stat">变化 <b style="color:${ch.absolute >= 0 ? "var(--good)" : "var(--bad)"}">${arrow} ${money(ch.absolute)}（${pct(ch.relative)}）</b></div>`;
+          const driverCols = [
+            { key: "city", label: "城市" }, { key: "category", label: "品类" },
+            { key: "baseline", label: "基期", num: true, fmt: r => money(r.baseline) },
+            { key: "current", label: "当前", num: true, fmt: r => money(r.current) },
+            { key: "change", label: "变化", num: true, fmt: r => `<span style="color:${r.change >= 0 ? "var(--good)" : "var(--bad)"}">${money(r.change)}</span>` },
+            { key: "contribution_ratio", label: "贡献占比", num: true, fmt: r => pct(r.contribution_ratio) },
+          ];
+          out.innerHTML = stat + `<div class="label" style="margin-top:14px">主要驱动维度（城市×品类）</div>`
+            + tableOf(d.top_drivers, driverCols) + answerBox(d.answer);
+        } catch (e) { out.innerHTML = `<span class="hint">错误：${esc(e.message)}</span>`; }
+        finally { btn.disabled = false; }
+      }
+
+      // ---- 分层 ----
+      async function segmentUsers() {
+        const out = document.querySelector("#segOut");
+        out.innerHTML = `<span class="hint">加载中...</span>`;
+        const d = await getJSON("/api/business/segments/users");
+        const cols = [
+          { key: "tier", label: "分层" },
+          { key: "user_count", label: "用户数", num: true },
+          { key: "gmv", label: "GMV", num: true, fmt: r => money(r.gmv) },
+          { key: "gmv_share", label: "GMV 占比", num: true, fmt: r => pct(r.gmv_share) },
+          { key: "avg_gmv_per_user", label: "人均 GMV", num: true, fmt: r => money(r.avg_gmv_per_user) },
+        ];
+        out.innerHTML = tableOf(d.segments, cols) + answerBox(d.answer);
+      }
+      async function segmentShops() {
+        const out = document.querySelector("#segOut");
+        out.innerHTML = `<span class="hint">加载中...</span>`;
+        const d = await getJSON("/api/business/segments/shops");
+        const cols = [
+          { key: "shop_name", label: "商家" }, { key: "city", label: "城市" }, { key: "category", label: "品类" },
+          { key: "gmv", label: "GMV", num: true, fmt: r => money(r.gmv) },
+          { key: "gmv_share", label: "GMV 占比", num: true, fmt: r => pct(r.gmv_share) },
+        ];
+        out.innerHTML = `<div class="hint">头部集中度（前 20% 商家 GMV 占比）：<b>${pct(d.pareto.top_20pct_shop_share)}</b></div>`
+          + tableOf(d.top_shops, cols) + answerBox(d.answer);
+      }
+
+      // ---- A/B 实验 ----
+      async function experiment() {
+        const out = document.querySelector("#expOut");
+        out.innerHTML = `<span class="hint">分析中...</span>`;
+        const d = await getJSON("/api/business/experiment");
+        const t = d.statistical_test;
+        const sigPill = t.significant ? `<span class="pill good">显著 p=${t.p_value.toFixed(4)}</span>` : `<span class="pill bad">不显著 p=${t.p_value.toFixed(4)}</span>`;
+        const rows = [
+          { group: "对照组（control）", ...d.control },
+          { group: "实验组（treatment）", ...d.treatment },
+        ];
+        const cols = [
+          { key: "group", label: "分组" },
+          { key: "user_count", label: "用户数", num: true },
+          { key: "avg_gmv", label: "人均 GMV", num: true, fmt: r => money(r.avg_gmv) },
+          { key: "std", label: "标准差", num: true, fmt: r => money(r.std) },
+        ];
+        out.innerHTML = `<div class="stat">提升幅度 <b style="color:var(--good)">+${pct(d.lift.relative)}</b></div>`
+          + `<div class="stat">z 值 <b>${t.z.toFixed(2)}</b></div>`
+          + `<div class="stat">显著性 ${sigPill}</div>`
+          + tableOf(rows, cols) + answerBox(d.answer);
+      }
+
+      // ---- 评测工作台 ----
+      async function runEval() {
+        const btn = document.querySelector("#evalBtn"); btn.disabled = true;
+        const out = document.querySelector("#evalOut"); out.innerHTML = `<span class="hint">跑 v1 评测中（免 key）...</span>`;
+        try {
+          const d = await getJSON("/api/eval/run?mode=v1");
+          out.innerHTML = `<span class="hint">已落库 run #${d.run_id}：通过 ${d.passed}/${d.num_cases}（正确率 ${pct(d.accuracy)}）。</span>`;
+          loadEvalRuns();
+        } catch (e) { out.innerHTML = `<span class="hint">错误：${esc(e.message)}</span>`; }
+        finally { btn.disabled = false; }
+      }
+      async function loadEvalRuns() {
+        const out = document.querySelector("#evalOut");
+        const d = await getJSON("/api/eval/runs");
+        const cmp = d.comparison || [];
+        if (!cmp.length) { out.innerHTML = `<span class="hint">暂无评测记录，点「跑 v1 评测」开始。</span>`; return; }
+        const cols = [
+          { key: "mode", label: "模式" }, { key: "model", label: "模型", fmt: r => r.model || "—" },
+          { key: "run_count", label: "次数", num: true },
+          { key: "avg_accuracy", label: "平均正确率", num: true, fmt: r => pct(r.avg_accuracy) },
+          { key: "avg_latency_ms", label: "平均延迟", num: true, fmt: r => r.avg_latency_ms.toFixed(0) + "ms" },
+          { key: "total_input_tokens", label: "输入 tokens", num: true },
+          { key: "total_output_tokens", label: "输出 tokens", num: true },
+          { key: "total_cost_usd", label: "估算成本", num: true, fmt: r => "$" + r.total_cost_usd.toFixed(4) },
+        ];
+        out.innerHTML = `<div class="label">版本对比</div>` + tableOf(cmp, cols);
+      }
+
+      // ---- 分析历史 ----
+      async function loadHistory() {
+        const out = document.querySelector("#historyOut");
+        const d = await getJSON("/api/analysis/history?limit=30");
+        const rows = d.history || [];
+        if (!rows.length) { out.innerHTML = `<span class="hint">暂无记录。</span>`; return; }
+        const kindLabel = { sql_query: "SQL 查询", anomaly: "异动诊断", segmentation: "分层", ab_experiment: "A/B 实验" };
+        const cols = [
+          { key: "id", label: "#", num: true },
+          { key: "kind", label: "类型", fmt: r => kindLabel[r.kind] || r.kind },
+          { key: "mode", label: "模式", fmt: r => r.mode || "—" },
+          { key: "question", label: "问题/指标", fmt: r => esc(r.question || r.metric || "—") },
+          { key: "answer", label: "结论", fmt: r => esc((r.answer || "").slice(0, 60)) },
+          { key: "created_at", label: "时间", fmt: r => r.created_at.replace("T", " ") },
+        ];
+        out.innerHTML = tableOf(rows, cols);
+      }
+      async function clearHistory() {
+        await fetch("/api/analysis/history", { method: "DELETE" });
+        loadHistory();
+      }
+
+      loadEvalRuns();
+      loadHistory();
+    </script>
+  </body>
+</html>

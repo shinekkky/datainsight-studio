@@ -30,6 +30,8 @@ def table_row_count(conn: sqlite3.Connection, table: str) -> int:
 def init_db() -> dict[str, int]:
     """建表 + 从 CSV 灌数（幂等：表已存在且有数据则跳过）。返回 {rows: n}。"""
     from backend.database.seed import seed_daily_metrics
+    from backend.database.seed_business import ensure_business_data
+    from backend.database.seed_ecommerce import ensure_ecommerce_data
 
     conn = get_connection()
     try:
@@ -45,6 +47,14 @@ def init_db() -> dict[str, int]:
         if need_seed:
             inserted = seed_daily_metrics(conn)
             conn.commit()
-        return {"rows": table_row_count(conn, "daily_metrics"), "inserted": inserted}
+
+        business = ensure_business_data()
+        ecommerce = ensure_ecommerce_data()
+        return {
+            "rows": table_row_count(conn, "daily_metrics"),
+            "inserted": inserted,
+            "business": business,
+            "ecommerce": ecommerce,
+        }
     finally:
         conn.close()

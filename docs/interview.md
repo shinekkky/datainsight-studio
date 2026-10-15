@@ -6,9 +6,9 @@
 
 ## 一、一句话定位
 
-一个把 **"数据 → SQL → 执行 → 回答"** 这条链路真正跑通的 SQL Agent 项目。本地生活平台场景（日期/城市/品类/曝光/点击/订单/GMV），用两种方式实现 "SQL 从哪来"：**v1 手写规则** 与 **v2 LLM Tool/Function Calling**，并附带 RAG 注入、只读安全基线、MCP 暴露、评测集、通用 CSV 上传。核心目的是**理解 Agent 的工作原理**，而不是堆功能。
+一个把 **"数据 → SQL → 执行 → 回答"** 这条链路真正跑通的 SQL Agent 项目。本地生活平台场景（日期/城市/品类/曝光/点击/订单/GMV），用两种方式实现 "SQL 从哪来"：**v1 手写规则** 与 **v2 LLM Tool/Function Calling**，并延伸到**经营分析**（异动诊断与贡献度、用户/商家分层、A/B 实验）与**评测工作台**（结果集比对、版本对比、成本）。附带 RAG 注入、只读安全基线、MCP 暴露、通用 CSV 上传。核心目的是**理解 Agent 怎么工作，并懂得如何度量它**。
 
-> 面试一句话：「我做了一个 SQL Agent，把'问题→SQL→执行→回答'这条链路打通，关键设计是把'SQL 从哪来'做成唯一可替换点——v1 是手写规则匹配，v2 换成 LLM Tool Calling，执行层和组回答逻辑完全不动。还加了 RAG 注入、只读安全基线、MCP 暴露、评测集，以及通用 CSV 上传能力。」
+> 面试一句话：「我做了一个 SQL Agent，把'问题→SQL→执行→回答'这条链路打通，关键设计是把'SQL 从哪来'做成唯一可替换点——v1 是手写规则匹配，v2 换成 LLM Tool Calling，执行层和组回答逻辑完全不动。并在此基础上加了经营分析（异动诊断、分层、A/B 实验）和结果集比对评测，分析结论带可验证证据、评测看结果不看写法。」
 
 ## 二、整体架构与数据流
 
@@ -16,19 +16,20 @@
 用户问题
    ↓
 「SQL 从哪来」← 唯一可替换点
-   v1: SqlAgent 正则匹配 → skills 查询模板（参数化 SQL）
+   v1: SqlAgent → skill 注册表派发（skill 自带触发模式，参数化 SQL）
    v2: LlmSqlAgent → LLM 生成 SQL，经 run_sql 工具调用
    ↓ SQL
-tools/sql_executor.execute_query()   ← 全局唯一执行入口，只放行只读 SELECT
+tools/sql_executor.run_query()   ← 全局唯一执行入口：只读 SELECT + 超时 + 行数上限
    ↓ rows
 组回答（v1 规则格式化 / v2 LLM 基于结果生成）
 ```
 
 **目录结构对应：**
-- `backend/agents/sql_agent.py` — v1，正则匹配 → skill → execute_query → 格式化回答
+- `backend/agents/sql_agent.py` — v1，skill 注册表派发 → run_query → 格式化回答
 - `backend/agents/llm_sql_agent.py` — v2，手写 agent 循环 + tool calling
-- `backend/tools/sql_executor.py` — 唯一执行入口，安全基线
-- `backend/skills/local_life_skills.py` — 具名查询能力（带参数的 SQL 模板）
+- `backend/agents/base.py` — AgentResponse：v1/v2 统一返回格式
+- `backend/tools/sql_executor.py` — 唯一执行入口，安全基线（只读 + 超时 + 行数上限）
+- `backend/skills/local_life_skills.py` — skill 注册表：具名查询能力自带触发模式
 - `backend/database/upload.py` — 通用 CSV 上传（自动建表 + 列类型推断）
 - `rag/knowledge.py` — RAG 知识层（术语检索 + 动态多表 schema）
 - `backend/mcp/server.py` — MCP server
@@ -40,8 +41,10 @@ tools/sql_executor.execute_query()   ← 全局唯一执行入口，只放行只
 
 整个项目的设计灵魂。v1 和 v2 共享同一条执行链路（`execute_query`），只有"生成 SQL"这一步不同。
 
-- v1 `SqlAgent.answer()` → `_match_skill()` 正则匹配 → 返回 skill dict `{intent, sql, params}` → `execute_query(sql, params)`
-- v2 `LlmSqlAgent.answer()` → LLM 在循环里调 `run_sql` 工具 → 同样走 `execute_query`
+- v1 `SqlAgent.answer()` → `match_skill()` 遍历 SKILL_REGISTRY（每个 skill 自带触发模式）→ 返回 skill dict `{intent, sql, params}` → `run_query(sql, params)`
+- v2 `LlmSqlAgent.answer()` → LLM 在循环里调 `run_sql` 工具 → 同样走 `run_query`
+
+新增 v1 能力 = 在 skills 里 `@register_skill` 一个新函数，agent 侧零改动。
 
 > **面试话术**：「这样设计的好处是：换上 LLM 就是'升级'，执行层和安全校验一行不动；反过来想退回手写兜底也只需换一个 agent。这其实是依赖倒置——执行层是稳定接口，'SQL 来源'是可替换策略。」
 
@@ -59,7 +62,7 @@ tools/sql_executor.execute_query()   ← 全局唯一执行入口，只放行只
 
 > **追问"为什么 LLM 出错能自我纠正"**：`except Exception` 把 SQL 执行错误字符串回喂给 LLM（作为 tool_result content），下一轮它会改写 SQL 重试。这是 agent 自我纠错的基础。
 
-### 3. 安全基线：只读 SELECT
+### 3. 安全与资源基线：只读 SELECT + 超时 + 行数上限
 
 ```python
 _SELECT_ONLY = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
@@ -67,7 +70,11 @@ _FORBIDDEN = re.compile(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETAC
 ```
 两道正则：必须以 SELECT/WITH 开头，且不含任何写操作关键字。不通过就抛 `UnsafeQueryError`。有测试覆盖。
 
-> **面试话术（主动承认局限）**：「这是 v2 接 LLM 时的安全基线，但正则方案有局限——比如能被 SQL 注释、子查询绕过。生产里更稳妥的是：SQLite 只读连接模式（`file:...?mode=ro`）+ 权限用户，或换 `sqlglot` 做 AST 解析。这里用正则是因为项目规模小、且 LLM 在 system prompt 里被约束只能 SELECT，属于纵深防御的一层。」
+此外 `run_query` 还有两道**资源防线**（同样有测试覆盖）：
+- **超时**：`set_progress_handler` 每 1 万条 VM 指令检查一次耗时，超过 5s 中断查询抛 `QueryTimeoutError`——防 LLM 生成的笛卡尔积/递归查询拖垮进程
+- **行数上限**：`fetchmany(200+1)` 截断，`truncated` 标记连同提示回喂 LLM（"结果已截断，请改用聚合或 LIMIT"）——防全量结果撑爆 LLM 上下文
+
+> **面试话术（主动承认局限）**：「只读校验的正则方案有局限——比如能被 SQL 注释、子查询绕过。生产里更稳妥的是：SQLite 只读连接模式（`file:...?mode=ro`）+ 权限用户，或换 `sqlglot` 做 AST 解析。这里用正则是因为项目规模小、且 LLM 在 system prompt 里被约束只能 SELECT，属于纵深防御的一层。超时和行数上限则是另一个维度：安全防'写坏'，资源上限防'查死'。」
 
 **主动承认局限 + 给出生产方案**，比硬辩正则万能加分得多。
 
@@ -85,12 +92,15 @@ _FORBIDDEN = re.compile(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETAC
 
 > **面试话术**：「MCP 解决的是'每个 LLM 应用都各自定义一套 tool schema'的碎片化问题。我把 SQL 能力暴露成 MCP server 后，任何支持 MCP 的客户端都能复用同一套工具定义。这是把'工具协议'标准化的一层。」
 
-### 6. 评测集：区分 v1 和 LLM 的判分
+### 6. 评测集：结果集比对（execution accuracy）
 
-- `answer_contains`（语义正确性）两种模式都校验
-- `sql_contains`（SQL 形态）**只对 v1 校验**，因为 LLM 的 SQL 形态可变（"最近一天 ORDER BY" 与"全周期 GROUP BY"都算对）
+每条 case 配一条人工校对的「期望 SQL」，运行时执行它得到期望结果集，与 agent 实际查到的 rows 比对（`evaluation/scoring.py`）：
 
-> **面试话术**：「评测设计的关键判断是：v1 手写 SQL 形态固定可逐字校验；LLM 的 SQL 等价但形态可变，必须按**答案语义**判分而不是按 SQL 文本。这反映了 Text-to-SQL 评测的本质——正确性看结果，不看写法。」
+- **结果集比对（主指标）**：列名/列序/行序无关、数值按两位小数归一，期望结果 ⊆ 实际结果即通过
+- **回答实体校验（辅指标）**：期望结果里的文本实体（品类名/城市名）必须出现在回答里，防"查对了但答错了"
+- 期望值不硬编码，种子数据换了评测依然成立
+
+> **面试话术**：「LLM 的 SQL 等价但形态可变——'最近一天 ORDER BY'和'全周期 GROUP BY'都可能对，按 SQL 文本判分会误杀。所以我按 NL2SQL 评测的标准做法（execution accuracy，同 Spider 数据集）：执行两边 SQL 比结果集。这反映了 Text-to-SQL 评测的本质——正确性看结果，不看写法。」
 
 ---
 
@@ -143,6 +153,39 @@ _FORBIDDEN = re.compile(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETAC
 
 ---
 
+## 四·五、经营分析 + 评测工作台（第二个进阶亮点）
+
+### 从"查数"到"分析"：为什么分析能力用规则而不是 LLM
+
+SQL Agent 只解决"数据怎么查出来"；经营分析 Agent（`business_ops.py`）解决"数据说明了什么"：
+异动诊断、贡献度拆解、用户/商家分层、A/B 实验分析。
+
+**关键决策：分析能力用 Python 规则实现，而不是让 LLM 生成分析结论。**
+
+> **面试话术**：「'GMV 跌了，是上海×美业拖累的，贡献 40%'这种结论，如果是 LLM 生成的，你没法验证它对不对。所以我用规则实现——贡献度就是两个周期的差值，各维度贡献额之和必须等于总变化，这个恒等式我还写成了测试。分析结论带证据，面试官才能追到每一行 SQL。」
+
+### 异动诊断的贡献度拆解
+
+- 查两个周期的明细 → Python 按 city / category / city×category 分组求和
+- 每个维度的贡献额 = 当前期 − 基期，贡献占比 = 贡献额 / 总变化
+- **硬约束**：Σ 各维度贡献额 == 总变化额（有测试 `test_anomaly_structure_and_contribution_consistency`）
+
+> **追问"为什么不用 SQL 一步算出来"**：贡献度需要跨两个时间窗口 + 三维度拆解 + 排序，SQL 也能写但要靠一堆 CASE WHEN 和窗口函数，可读性差、难测试。规则实现能对每个维度做单元测试，还能顺带输出 evidence（文字证据链）。
+
+### A/B 实验：手写 z 检验，零依赖
+
+treatment vs control 人均 GMV，用 z 检验（Welch t-test 大样本近似）判显著性，`math.erf` 实现正态 CDF，不引入 scipy。
+
+> **面试话术（讲踩坑，加分）**：'第一版数据里 treatment 每单提 8%，但因为订单数随机波动，人均 GMV 差异被稀释到 1.86%、不显著。这本身就是实验设计的教训——效应被噪声淹没。改成固定订单数后效应清晰（提升 7%，p=0.015）。这个坑比"正确算出显著性"更能体现我对实验设计的感觉。'
+
+### 评测工作台：度量 AI 产品
+
+评测运行落库（`eval_runs` + 逐 case 明细），按版本对比正确率/延迟/token/成本。回答"换模型值不值"。
+
+> **面试话术**：'AI 产品最难的命题是"怎么衡量它好不好"。我把正确率、延迟、token 成本三个维度摆在一起，还能版本对比——这是产品经理该有的度量意识，而不是只看"能不能跑通"。'
+
+---
+
 ## 五、可能被深挖的代码细节
 
 | 追问点 | 回答 |
@@ -172,7 +215,7 @@ A: 三层：① system prompt 约束只能只读 SELECT；② `execute_query` �
 A: 三个点不动：execute_query、agent 循环、API。要改的：① RAG 从关键词匹配换向量检索 + SQL 示例库 few-shot；② 多表已支持（上传功能），需更强的术语消歧；③ schema 文档从 `PRAGMA table_info` 自动生成（上传功能已做了动态化）。
 
 **Q: 评测集为什么 LLM 不校验 SQL 形态？**
-A: 因为等价 SQL 形态不唯一。同一句"天津 GMV 最高品类"，`GROUP BY ORDER BY` 和 `ORDER BY ... LIMIT 1` 都对。按 SQL 文本判分会误杀正确答案，必须按结果语义判分。
+A: 因为等价 SQL 形态不唯一。同一句"天津 GMV 最高品类"，`GROUP BY ORDER BY` 和 `ORDER BY ... LIMIT 1` 都对。按 SQL 文本判分会误杀正确答案，所以升级成了结果集比对（execution accuracy）：执行期望 SQL 和 agent 的 SQL，比结果集而不是比写法。
 
 **Q: 上传任意 CSV，LLM 怎么知道表长什么样？**
 A: 上传时做列类型推断，把 `{列名, 类型, 日期格式}` 存进 `_meta_tables`；LLM 每次调用前动态遍历所有表拼 schema 文档注入 system prompt。所以 LLM 看到的永远是"当前库里所有表的真实结构"。
@@ -189,10 +232,9 @@ A: 项目刻意零重依赖——`requirements.txt` 只有 fastapi/uvicorn/anthr
 
 1. **安全**：SQLite 只读连接（`?mode=ro`）替代正则，或 `sqlglot` AST 解析
 2. **RAG**：换向量检索 + SQL 示例库（few-shot），支持复杂多表语义
-3. **评测**：引入执行结果等价性比对（SQL 执行结果集合相等即 pass），而非关键词包含
-4. **可观测**：trace 落库，方便回放和回归
-5. **并发**：当前 `get_connection()` 每次新建连接，高并发下可换连接池
-6. **爬取采集**：占位已留，可接真实数据源（反爬、清洗、合规单独一期）
+3. **可观测**：trace 落库，方便回放和回归
+4. **并发**：当前 `get_connection()` 每次新建连接，高并发下可换连接池
+5. **爬取采集**：占位已留，可接真实数据源（反爬、清洗、合规单独一期）
 
 ---
 
@@ -202,9 +244,9 @@ A: 项目刻意零重依赖——`requirements.txt` 只有 fastapi/uvicorn/anthr
 pip install -r requirements.txt
 cp .env.example .env   # 填 ANTHROPIC_API_KEY（v2 才需要）
 python main.py         # http://127.0.0.1:8020
-pytest -q              # 17 passed
+pytest -q              # 46 passed
 python -m evaluation.run_eval        # v1 评测（免 key）
 python -m evaluation.run_eval --llm  # 含 LLM 评测
 ```
 
-前端：`/`（SQL Agent，可切 v1/v2 + 上传 CSV）、`/ecommerce`（电商诊断）。
+前端：`/`（SQL Agent，可切 v1/v2 + 上传 CSV）、`/business`（经营分析 + 评测工作台）、`/ecommerce`（电商诊断）。

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,86 +23,140 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 from backend.agents.llm_sql_agent import LlmSqlAgent
 from backend.agents.sql_agent import SqlAgent
 from backend.database.connection import init_db
+from backend.tools.sql_executor import run_query
 from evaluation.cases import CASES
+from evaluation.scoring import check_case
 
 
-def check(case: dict, result: dict, mode: str) -> list[str]:
-    """返回失败原因列表；空列表表示通过。
-
-    answer_contains：两种模式都校验（语义正确性）。
-    sql_contains：只在 v1 校验（手写 SQL 形态固定）；LLM 的 SQL 形态可变，不校验。
-    """
-    failures = []
-    answer = result.get("answer", "") or ""
-    sql = result.get("sql", "") or ""
-    for needle in case.get("answer_contains", []):
-        if needle not in answer:
-            failures.append(f"answer 缺少「{needle}」")
-    if mode == "v1":
-        for needle in case.get("sql_contains", []):
-            if needle not in sql:
-                failures.append(f"sql 缺少「{needle}」")
-    return failures
+def evaluate(case: dict, result: dict) -> list[str]:
+    """执行 case 的期望 SQL 拿期望结果集，与 agent 结果做比对 + 回答实体校验。"""
+    expected_rows = run_query(case["expected_sql"]).rows
+    return check_case(case, result, expected_rows)
 
 
-def run_v1() -> None:
+def run_v1_suite() -> dict:
+    """跑 v1 评测，返回结构化结果（含逐 case 明细、延迟），可直接落库。"""
     init_db()
     agent = SqlAgent()
     applicable = [c for c in CASES if "v1" in c["modes"]]
-    print(f"=== 评测 v1（手写 SQL，{len(applicable)} 条）===")
-    passed = 0
+    cases = []
+    total_latency = 0.0
     for c in applicable:
+        start = time.perf_counter()
         result = agent.answer(c["question"])
-        failures = check(c, result, "v1")
-        status = "PASS" if not failures else "FAIL"
-        if not failures:
-            passed += 1
-        print(f"[{status}] {c['id']}  {c['question']}")
-        for f in failures:
-            print(f"        - {f}")
-        if failures:
-            print(f"        answer: {result.get('answer')}")
-            print(f"        sql: {result.get('sql')}")
-    print(f"v1 通过率：{passed}/{len(applicable)}\n")
+        latency_ms = (time.perf_counter() - start) * 1000
+        total_latency += latency_ms
+        failures = evaluate(c, result)
+        cases.append(
+            {
+                "case_id": c["id"],
+                "passed": not failures,
+                "failures": failures,
+                "latency_ms": round(latency_ms, 1),
+            }
+        )
+    return {
+        "mode": "v1",
+        "model": None,
+        "num_cases": len(applicable),
+        "passed": sum(1 for c in cases if c["passed"]),
+        "cases": cases,
+        "total_latency_ms": round(total_latency, 1),
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+    }
 
 
-def run_llm() -> None:
+def run_llm_suite() -> dict | None:
+    """跑 LLM 评测；无 key 返回 None。返回结构同 run_v1_suite（含 token）。"""
     if not os.environ.get("ANTHROPIC_API_KEY"):
-        print("跳过 LLM 评测：未设置 ANTHROPIC_API_KEY\n")
-        return
+        return None
     init_db()
     agent = LlmSqlAgent()
     applicable = [c for c in CASES if "llm" in c["modes"]]
-    print(f"=== 评测 LLM（{agent.model}，{len(applicable)} 条，会产生真实 API 费用）===")
-    passed = 0
+    cases = []
+    total_latency = 0.0
+    total_in = total_out = total_cache = 0
     for c in applicable:
+        start = time.perf_counter()
         try:
             result = agent.answer(c["question"])
         except Exception as e:  # noqa: BLE001
-            print(f"[FAIL] {c['id']}  {c['question']}\n        异常：{e}")
+            cases.append(
+                {"case_id": c["id"], "passed": False, "failures": [f"异常：{e}"], "latency_ms": None}
+            )
             continue
-        failures = check(c, result, "llm")
-        status = "PASS" if not failures else "FAIL"
-        if not failures:
-            passed += 1
-        print(f"[{status}] {c['id']}  {c['question']}")
-        for f in failures:
+        latency_ms = (time.perf_counter() - start) * 1000
+        total_latency += latency_ms
+        failures = evaluate(c, result)
+        usage = result.get("usage") or {}
+        total_in += usage.get("input_tokens") or 0
+        total_out += usage.get("output_tokens") or 0
+        total_cache += usage.get("cache_read_input_tokens") or 0
+        cases.append(
+            {
+                "case_id": c["id"],
+                "passed": not failures,
+                "failures": failures,
+                "latency_ms": round(latency_ms, 1),
+            }
+        )
+    return {
+        "mode": "llm",
+        "model": agent.model,
+        "num_cases": len(applicable),
+        "passed": sum(1 for c in cases if c["passed"]),
+        "cases": cases,
+        "total_latency_ms": round(total_latency, 1),
+        "input_tokens": total_in,
+        "output_tokens": total_out,
+        "cache_read_tokens": total_cache,
+    }
+
+
+def _print_suite(suite: dict) -> None:
+    mode = suite["mode"]
+    model = suite.get("model") or ""
+    print(f"=== 评测 {mode}（{model or '手写 SQL'}，{suite['num_cases']} 条，结果集比对）===")
+    for c in suite["cases"]:
+        status = "PASS" if c["passed"] else "FAIL"
+        print(f"[{status}] {c['case_id']}")
+        for f in c["failures"]:
             print(f"        - {f}")
-        if failures:
-            print(f"        answer: {result.get('answer')}")
-            print(f"        sql: {result.get('sql')}")
-        usage = result.get("usage", {})
-        print(f"        tokens: in={usage.get('input_tokens')} out={usage.get('output_tokens')}")
-    print(f"LLM 通过率：{passed}/{len(applicable)}\n")
+    print(
+        f"{mode} 通过率：{suite['passed']}/{suite['num_cases']}"
+        f"  耗时 {suite['total_latency_ms']:.0f}ms"
+        + (f"  tokens in={suite['input_tokens']} out={suite['output_tokens']}" if mode == "llm" else "")
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SQL Agent 评测")
+    parser = argparse.ArgumentParser(description="SQL Agent 评测（结果集比对 / execution accuracy）")
     parser.add_argument("--llm", action="store_true", help="同时评测 LLM 模式（需 ANTHROPIC_API_KEY，产生费用）")
+    parser.add_argument("--save", action="store_true", help="评测结果落库到评测工作台（eval_runs）")
     args = parser.parse_args()
-    run_v1()
+
+    v1 = run_v1_suite()
+    _print_suite(v1)
+    if args.save:
+        from backend.evaluation.report import record_run
+
+        v1["label"] = "v1 手写 SQL"
+        record_run(v1)
+
     if args.llm:
-        run_llm()
+        llm = run_llm_suite()
+        if llm is None:
+            print("\n跳过 LLM 评测：未设置 ANTHROPIC_API_KEY\n")
+        else:
+            print()
+            _print_suite(llm)
+            if args.save:
+                from backend.evaluation.report import record_run
+
+                llm["label"] = f"v2 LLM（{llm['model']}）"
+                record_run(llm)
 
 
 if __name__ == "__main__":
