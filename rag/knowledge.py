@@ -119,7 +119,12 @@ def build_dynamic_schema_context() -> str:
 
 
 def build_prompt_context(question: str) -> str:
-    """把检索结果拼成一段提示词上下文文本。"""
+    """把检索结果拼成一段提示词上下文文本。
+
+    除表结构与业务术语外，还会检索「指标口径知识库」——同名指标在不同团队
+    可能有不同定义（如 GMV 是否扣退款），把认证口径显式注入 prompt，
+    是减少 LLM「查对了数、答错了口径」的关键一步。
+    """
     ctx = retrieve_context(question)
     lines = ["【数据库结构】", ctx["schema"]]
     if ctx["glossary"]:
@@ -127,4 +132,13 @@ def build_prompt_context(question: str) -> str:
         lines.append("【业务术语】")
         for entry in ctx["glossary"]:
             lines.append(f"- {entry['term']}：{entry['definition']}")
+    try:
+        from backend.analysis.metrics_catalog import build_metric_context
+
+        metric_ctx = build_metric_context(question)
+    except Exception:
+        metric_ctx = ""
+    if metric_ctx:
+        lines.append("")
+        lines.append(metric_ctx)
     return "\n".join(lines)

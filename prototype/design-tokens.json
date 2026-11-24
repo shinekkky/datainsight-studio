@@ -1,0 +1,128 @@
+{
+  "name": "DataInsight Studio",
+  "version": "2.0",
+  "description": "产品工作台设计令牌。可直接映射到 Figma 颜色/文本/效果样式。",
+  "color": {
+    "light": {
+      "plane": "#f7f8f7",
+      "surface": "#fcfcfb",
+      "surface2": "#f1f2ef",
+      "surface3": "#e9ebe6",
+      "ink": "#0b0b0b",
+      "ink2": "#52514e",
+      "ink3": "#898781",
+      "line": "#e1e0d9",
+      "lineStrong": "#c3c2b7",
+      "series1": "#2a78d6",
+      "series2": "#eb6834",
+      "series3": "#1baf7a",
+      "series4": "#eda100",
+      "good": "#0ca30c",
+      "warning": "#fab219",
+      "serious": "#ec835a",
+      "critical": "#d03b3b",
+      "heat0": "#eef5fe",
+      "heat1": "#cde2fb",
+      "heat2": "#9ec5f4",
+      "heat3": "#6da7ec",
+      "heat4": "#3987e5",
+      "heat5": "#256abf",
+      "heat6": "#184f95"
+    },
+    "dark": {
+      "plane": "#0d0d0d",
+      "surface": "#1a1a19",
+      "surface2": "#222220",
+      "surface3": "#2c2c2a",
+      "ink": "#f0efec",
+      "ink2": "#c3c2b7",
+      "ink3": "#898781",
+      "line": "#2c2c2a",
+      "lineStrong": "#383835",
+      "series1": "#3987e5",
+      "series2": "#d95926",
+      "series3": "#199e70",
+      "series4": "#c98500",
+      "good": "#0ca30c",
+      "warning": "#fab219",
+      "serious": "#ec835a",
+      "critical": "#d03b3b",
+      "heat0": "#12253b",
+      "heat1": "#0d366b",
+      "heat2": "#184f95",
+      "heat3": "#256abf",
+      "heat4": "#3987e5",
+      "heat5": "#6da7ec",
+      "heat6": "#9ec5f4"
+    }
+  },
+  "typography": {
+    "family": "system-ui, -apple-system, \"Segoe UI\", \"Microsoft YaHei\", sans-serif",
+    "mono": "\"SFMono-Regular\", Consolas, \"Liberation Mono\", Menlo, monospace",
+    "size": {
+      "pageTitle": "26px",
+      "pageTitleLarge": "30px",
+      "sectionTitle": "18px",
+      "cardTitle": "15px",
+      "body": "14px",
+      "bodyLarge": "14.5px",
+      "small": "12px",
+      "tiny": "11px",
+      "statValue": "28px",
+      "hero": "48px"
+    },
+    "weight": {
+      "regular": 400,
+      "semibold": 600,
+      "bold": 700,
+      "extrabold": 800
+    },
+    "figures": {
+      "standalone": "proportional-nums",
+      "table": "tabular-nums"
+    }
+  },
+  "spacing": {
+    "1": "4px",
+    "2": "8px",
+    "3": "12px",
+    "4": "16px",
+    "5": "20px",
+    "6": "24px",
+    "7": "28px"
+  },
+  "radius": {
+    "card": "14px",
+    "control": "9px",
+    "small": "8px",
+    "pill": "999px"
+  },
+  "shadow": {
+    "card": "0 1px 2px rgba(11,11,11,0.04), 0 8px 24px rgba(11,11,11,0.04)",
+    "modal": "0 12px 40px rgba(11,11,11,0.12)"
+  },
+  "chart": {
+    "lineWidth": "2px",
+    "markerSize": "8px",
+    "markerRing": "2px surface",
+    "barMaxThickness": "24px",
+    "barDataEndRadius": "4px",
+    "gridline": "1px solid line",
+    "areaOpacity": 0.1,
+    "legend": "required for >=2 series; none for single series",
+    "labels": "selective: endpoint / extreme / story series only",
+    "tooltip": "line chart crosshair + tooltip; bar chart native title"
+  },
+  "breakpoints": {
+    "desktop": "1180px",
+    "tablet": "860px",
+    "mobile": "520px"
+  },
+  "components": {
+    "sidebarWidth": "248px",
+    "topbarHeight": "64px",
+    "contentMaxWidth": "1440px",
+    "statGrid": "4 columns desktop / 2 tablet / 1 mobile",
+    "metricGrid": "3 columns desktop / 2 tablet / 1 mobile"
+  }
+}

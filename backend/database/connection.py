@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
-DB_PATH = ROOT_DIR / "data" / "processed" / "life_platform.db"
+# 测试可通过 DI_DB_PATH 指向独立临时库，避免 pytest 写入开发库/评测工作台。
+DB_PATH = Path(
+    os.environ.get("DI_DB_PATH", str(ROOT_DIR / "data" / "processed" / "life_platform.db"))
+)
 
 
 def get_connection() -> sqlite3.Connection:

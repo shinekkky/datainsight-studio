@@ -1,4 +1,4 @@
-"""DataInsight-Agent 入口。
+"""DataInsight Studio 入口。
 
 等价于：uvicorn backend.api.main:app --port 8020
 """

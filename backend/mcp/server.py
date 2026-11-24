@@ -18,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 
 from backend.tools.sql_executor import execute_query, get_schema as fetch_schema
 
-server = MCPServer("datainsight-agent-sql")
+server = MCPServer("datainsight-studio-sql")
 
 
 @server.tool()

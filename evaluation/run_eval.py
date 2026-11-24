@@ -118,7 +118,9 @@ def run_llm_suite() -> dict | None:
 def _print_suite(suite: dict) -> None:
     mode = suite["mode"]
     model = suite.get("model") or ""
-    print(f"=== 评测 {mode}（{model or '手写 SQL'}，{suite['num_cases']} 条，结果集比对）===")
+    method = "分析一致性检查" if mode == "product" else "结果集比对"
+    who = model or ("规则计算" if mode == "product" else "手写 SQL")
+    print(f"=== 评测 {mode}（{who}，{suite['num_cases']} 条，{method}）===")
     for c in suite["cases"]:
         status = "PASS" if c["passed"] else "FAIL"
         print(f"[{status}] {c['case_id']}")
@@ -132,8 +134,11 @@ def _print_suite(suite: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SQL Agent 评测（结果集比对 / execution accuracy）")
+    parser = argparse.ArgumentParser(
+        description="SQL Agent 评测（结果集比对 / execution accuracy）+ 分析一致性评测"
+    )
     parser.add_argument("--llm", action="store_true", help="同时评测 LLM 模式（需 ANTHROPIC_API_KEY，产生费用）")
+    parser.add_argument("--product", action="store_true", help="同时跑分析一致性 / 报告完整性评测（免 key）")
     parser.add_argument("--save", action="store_true", help="评测结果落库到评测工作台（eval_runs）")
     args = parser.parse_args()
 
@@ -144,6 +149,17 @@ def main() -> None:
 
         v1["label"] = "v1 手写 SQL"
         record_run(v1)
+
+    if args.product:
+        from evaluation.product_cases import run_product_suite
+
+        print()
+        product = run_product_suite()
+        _print_suite(product)
+        if args.save:
+            from backend.evaluation.report import record_run
+
+            record_run(product)
 
     if args.llm:
         llm = run_llm_suite()

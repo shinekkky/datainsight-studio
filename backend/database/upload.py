@@ -189,6 +189,13 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> list[dict[str, 
     return [{"name": r["name"], "type": r["type"]} for r in rows]
 
 
+def _table_row_count(conn: sqlite3.Connection, table_name: str) -> int:
+    try:
+        return int(conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
+
+
 def list_tables() -> list[dict[str, Any]]:
     """返回所有可查表：内置业务表 + 上传表。"""
     conn = get_connection()
@@ -199,6 +206,7 @@ def list_tables() -> list[dict[str, Any]]:
                 "table_name": name,
                 "source": "builtin",
                 "columns": _table_columns(conn, name),
+                "row_count": _table_row_count(conn, name),
             }
             for name, label in BUILTIN_TABLES
         ]

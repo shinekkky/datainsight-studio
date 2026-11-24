@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="DataInsight Studio：面向业务团队的智能数据分析与决策工作台。" />
+    <title>DataInsight Studio · 业务分析工作台</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar" id="sidebar">
+        <a class="brand" href="#/home">
+          <div class="brand-mark">DI</div>
+          <div>
+            <div class="brand-name">DataInsight Studio</div>
+            <div class="brand-sub">业务分析工作台</div>
+          </div>
+        </a>
+
+        <nav class="nav" id="nav">
+          <div class="nav-group">工作</div>
+          <a data-route="home" href="#/home"><span class="ico">▦</span>工作台</a>
+          <a data-route="ask" href="#/ask"><span class="ico">⌕</span>智能问答</a>
+          <a data-route="analysis" href="#/analysis"><span class="ico">▤</span>指标分析</a>
+          <a data-route="experiment" href="#/experiment"><span class="ico">◫</span>A/B 实验</a>
+          <a data-route="reports" href="#/reports"><span class="ico">▧</span>智能报告</a>
+          <div class="nav-group">资产与质量</div>
+          <a data-route="metrics" href="#/metrics"><span class="ico">◎</span>指标中心</a>
+          <a data-route="data" href="#/data"><span class="ico">⬒</span>数据管理</a>
+          <a data-route="quality" href="#/quality"><span class="ico">✓</span>评测与质量</a>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="data-chip">
+            <span class="dot"></span>
+            <div>
+              <b>本地生活演示库</b>
+              <small>合成数据 · 7 天 · 4 城 × 4 品类</small>
+            </div>
+          </div>
+          <a class="legacy-link" href="/business" target="_blank" rel="noreferrer">技术视角旧版 ↗</a>
+        </div>
+      </aside>
+      <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+      <div class="main">
+        <header class="topbar">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0">
+            <button class="icon-btn menu-btn" id="menuBtn" aria-label="打开菜单">☰</button>
+            <div class="crumb" id="crumb">工作台</div>
+          </div>
+          <div class="top-actions">
+            <div class="demo-badge" id="apiBadge">连接中…</div>
+            <button class="icon-btn" id="themeBtn" title="切换主题" aria-label="切换主题">◐</button>
+            <div class="avatar" title="业务同学">业</div>
+          </div>
+        </header>
+
+        <main id="view" class="view">
+          <div class="loading"><span class="spinner"></span> 正在加载工作台…</div>
+        </main>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="modal" class="modal hidden"></div>
+
+    <script src="./charts.js"></script>
+    <script src="./mock.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

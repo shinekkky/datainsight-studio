@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass
+from datetime import date, timedelta
 from statistics import mean, stdev
 from typing import Any
 
@@ -36,6 +38,398 @@ class _Period:
 
 class BusinessOpsAgent:
     """规则化经营分析。数据来自 daily_metrics（本地生活平台每日指标）。"""
+
+    # ---- 工作台总览 ----
+
+    def overview(self, current_days: int = 3, baseline_days: int = 3) -> dict[str, Any]:
+        """工作台首页总览：核心 KPI、趋势、头部维度与异动预览。
+
+        与诊断接口共用同一份 daily_metrics 数据与窗口口径，避免首页和
+        诊断页出现两个不一致的「最近 3 天」。
+        """
+        rows = run_query(
+            "SELECT date, city, category, impressions, clicks, orders, gmv "
+            "FROM daily_metrics"
+        ).rows
+        if not rows:
+            return {"type": "overview", "answer": "暂无数据。", "kpis": [], "trend": []}
+
+        dates = sorted({r["date"] for r in rows})
+        cur_start, cur_end, cur_dates = _window(dates, dates[-1], current_days, 0)
+        base_start, base_end, base_dates = _window(
+            dates, dates[-1], baseline_days, current_days
+        )
+        cur_rows = [r for r in rows if r["date"] in cur_dates]
+        base_rows = [r for r in rows if r["date"] in base_dates]
+        cur = _sum_metrics(cur_rows)
+        base = _sum_metrics(base_rows)
+
+        # 最近 7 天逐日趋势（不足 7 天则全量）
+        trend_dates = dates[-7:]
+        trend: list[dict[str, Any]] = []
+        for d in trend_dates:
+            day = _sum_metrics([r for r in rows if r["date"] == d])
+            trend.append(
+                {
+                    "date": d,
+                    "gmv": day["gmv"],
+                    "orders": day["orders"],
+                    "impressions": day["impressions"],
+                    "clicks": day["clicks"],
+                    "ctr": _ratio(day["clicks"], day["impressions"]),
+                    "order_cvr": _ratio(day["orders"], day["clicks"]),
+                    "aov": _ratio(day["gmv"], day["orders"]),
+                }
+            )
+
+        kpis = [
+            _kpi("gmv", "GMV", cur["gmv"], base["gmv"], "currency", trend, "gmv"),
+            _kpi("orders", "订单量", cur["orders"], base["orders"], "number", trend, "orders"),
+            _kpi(
+                "order_cvr", "下单转化率",
+                _ratio(cur["orders"], cur["clicks"]),
+                _ratio(base["orders"], base["clicks"]),
+                "percent", trend, "order_cvr", rate=True,
+            ),
+            _kpi(
+                "aov", "客单价",
+                _ratio(cur["gmv"], cur["orders"]),
+                _ratio(base["gmv"], base["orders"]),
+                "currency", trend, "aov",
+            ),
+        ]
+
+        top_city = _top_dimension(cur_rows, "city")
+        top_category = _top_dimension(cur_rows, "category")
+
+        # 异动预览：城市维度贡献额绝对值前 4
+        city_contrib = _contributions(
+            cur_rows, base_rows, key=lambda r: r["city"], value_key="gmv"
+        )
+        preview = sorted(city_contrib, key=lambda c: abs(c["change"]), reverse=True)[:4]
+        preview = [
+            {
+                "name": c["dim"],
+                "current": c["current"],
+                "baseline": c["baseline"],
+                "change": c["change"],
+                "contribution_ratio": c["contribution_ratio"],
+            }
+            for c in preview
+        ]
+
+        total_change = cur["gmv"] - base["gmv"]
+        direction = "增长" if total_change >= 0 else "下滑"
+        driver = preview[0] if preview else None
+        insight = (
+            f"最近 {current_days} 天 GMV {direction} ¥{abs(total_change):,.0f}"
+            f"（{_signed_pct(_ratio(total_change, base['gmv']))}）。"
+        )
+        if driver:
+            insight += (
+                f"{'主要拉动' if driver['change'] >= 0 else '主要拖累'}来自"
+                f"{driver['name']}（{_signed_money(driver['change'])}）。"
+            )
+
+        return {
+            "type": "overview",
+            "data_range": {
+                "start": dates[0],
+                "end": dates[-1],
+                "days": len(dates),
+                "freshness": dates[-1],
+            },
+            "current_period": {"start": cur_start, "end": cur_end, "days": current_days},
+            "baseline_period": {"start": base_start, "end": base_end, "days": baseline_days},
+            "kpis": kpis,
+            "trend": trend,
+            "top_city": top_city,
+            "top_category": top_category,
+            "anomaly_preview": preview,
+            "insight": insight,
+            "data_quality": {
+                "source": "合成演示数据",
+                "row_count": len(rows),
+                "note": "数据为项目演示用合成数据，所有结论仅用于功能与评测展示，不代表真实业务表现。",
+            },
+        }
+
+    # ---- 转化漏斗 ----
+
+    def funnel(self, days: int = 7, dimension: str | None = "city") -> dict[str, Any]:
+        """曝光 → 点击 → 下单转化漏斗，并定位转化损耗最大的环节。"""
+        if dimension not in (None, "city", "category"):
+            raise ValueError("dimension 只能是 city / category / 空")
+
+        rows = run_query(
+            "SELECT date, city, category, impressions, clicks, orders FROM daily_metrics"
+        ).rows
+        if not rows:
+            return {"type": "funnel", "stages": [], "answer": "暂无漏斗数据。"}
+
+        dates = sorted({r["date"] for r in rows})
+        window = set(dates[-max(1, days):])
+        rows = [r for r in rows if r["date"] in window]
+        totals = {
+            "impressions": sum(r["impressions"] for r in rows),
+            "clicks": sum(r["clicks"] for r in rows),
+            "orders": sum(r["orders"] for r in rows),
+        }
+
+        stages = _funnel_stages(totals)
+        bottleneck = max(stages[1:], key=lambda s: 1 - s["rate_from_prev"])
+
+        by_dimension: list[dict[str, Any]] = []
+        if dimension:
+            groups: dict[str, dict[str, int]] = defaultdict(
+                lambda: {"impressions": 0, "clicks": 0, "orders": 0}
+            )
+            for r in rows:
+                g = groups[r[dimension]]
+                for k in totals:
+                    g[k] += r[k]
+            for name, g in groups.items():
+                by_dimension.append(
+                    {
+                        "name": name,
+                        **g,
+                        "ctr": _ratio(g["clicks"], g["impressions"]),
+                        "order_cvr": _ratio(g["orders"], g["clicks"]),
+                        "order_rate": _ratio(g["orders"], g["impressions"]),
+                    }
+                )
+            by_dimension.sort(key=lambda x: x["orders"], reverse=True)
+
+        return {
+            "type": "funnel",
+            "window": {"start": min(window), "end": max(window), "days": len(window)},
+            "stages": stages,
+            "bottleneck": {
+                "key": bottleneck["key"],
+                "label": bottleneck["label"],
+                "rate_from_prev": bottleneck["rate_from_prev"],
+                "drop_from_prev": 1 - bottleneck["rate_from_prev"],
+                "hint": f"{bottleneck['label']}环节转化率最低，是当前漏斗的主要损耗点。",
+            },
+            "by_dimension": by_dimension,
+            "dimension": dimension,
+            "answer": (
+                f"最近 {len(window)} 天曝光 {totals['impressions']:,} → 点击 "
+                f"{totals['clicks']:,}（CTR {_ratio(totals['clicks'], totals['impressions']) * 100:.1f}%）→ "
+                f"下单 {totals['orders']:,}（点击转化 {_ratio(totals['orders'], totals['clicks']) * 100:.1f}%）。"
+                f"主要损耗在「{bottleneck['label']}」环节。"
+            ),
+        }
+
+    # ---- 留存 / 复购 ----
+
+    def retention(self, days: int = 7) -> dict[str, Any]:
+        """用户复购与简化留存：按首单日期分 cohort，看 D0-D6 回访率。
+
+        数据来自 user_orders 明细。演示数据每位用户固定 10 单，因此复购率
+        天然偏高——这在报告里必须明确标注，不能包装成真实业务留存。
+        """
+        # 明细分析需要全量用户订单，显式放宽行数上限（默认 200 行是给 LLM 查询的保护）
+        rows = run_query(
+            "SELECT user_id, order_date, gmv FROM user_orders",
+            max_rows=50_000,
+        ).rows
+        if not rows:
+            return {"type": "retention", "cohorts": [], "answer": "暂无用户订单数据。"}
+
+        max_date = max(date.fromisoformat(r["order_date"]) for r in rows)
+        min_date = min(date.fromisoformat(r["order_date"]) for r in rows)
+        user_dates: dict[str, set[date]] = defaultdict(set)
+        user_gmv: dict[str, float] = defaultdict(float)
+        user_orders: dict[str, int] = defaultdict(int)
+        for r in rows:
+            d = date.fromisoformat(r["order_date"])
+            user_dates[r["user_id"]].add(d)
+            user_gmv[r["user_id"]] += r["gmv"]
+            user_orders[r["user_id"]] += 1
+
+        first_date = {uid: min(ds) for uid, ds in user_dates.items()}
+        cohorts_map: dict[date, list[str]] = defaultdict(list)
+        for uid, first in first_date.items():
+            cohorts_map[first].append(uid)
+
+        span = min(days - 1, (max_date - min_date).days)
+        cohorts: list[dict[str, Any]] = []
+        for first in sorted(cohorts_map):
+            members = cohorts_map[first]
+            curve: list[float | None] = []
+            for n in range(days):
+                target = first + timedelta(days=n)
+                if target > max_date or n > span:
+                    curve.append(None)
+                else:
+                    retained = sum(1 for uid in members if target in user_dates[uid])
+                    curve.append(round(retained / len(members), 4) if members else None)
+            cohorts.append(
+                {
+                    "cohort": first.isoformat(),
+                    "size": len(members),
+                    "retention": curve,
+                }
+            )
+
+        overall: list[dict[str, Any]] = []
+        for n in range(days):
+            eligible = [c for c in cohorts if c["retention"][n] is not None]
+            if not eligible:
+                overall.append({"day": n, "rate": None, "base_users": 0})
+                continue
+            base_users = sum(c["size"] for c in eligible)
+            retained = sum(c["retention"][n] * c["size"] for c in eligible)
+            overall.append(
+                {
+                    "day": n,
+                    "rate": round(retained / base_users, 4) if base_users else None,
+                    "base_users": base_users,
+                }
+            )
+
+        total_users = len(user_dates)
+        repeat_users = sum(1 for n in user_orders.values() if n >= 2)
+        buckets = [
+            ("1 单", lambda n: n == 1),
+            ("2-3 单", lambda n: 2 <= n <= 3),
+            ("4-6 单", lambda n: 4 <= n <= 6),
+            ("7 单及以上", lambda n: n >= 7),
+        ]
+        distribution = []
+        for label, pred in buckets:
+            users = sum(1 for n in user_orders.values() if pred(n))
+            distribution.append(
+                {
+                    "bucket": label,
+                    "users": users,
+                    "share": round(users / total_users, 4) if total_users else 0.0,
+                }
+            )
+
+        # 订单数在演示数据里被固定为 10 单，单看频次分布没有区分度；
+        # 再用「有下单的不同日期数」给一个更有信息量的活跃天数分布。
+        day_counts = {uid: len(ds) for uid, ds in user_dates.items()}
+        activity_buckets = [
+            ("1-2 天", lambda n: 1 <= n <= 2),
+            ("3-4 天", lambda n: 3 <= n <= 4),
+            ("5 天", lambda n: n == 5),
+            ("6-7 天", lambda n: n >= 6),
+        ]
+        activity_distribution = []
+        for label, pred in activity_buckets:
+            users = sum(1 for n in day_counts.values() if pred(n))
+            activity_distribution.append(
+                {
+                    "bucket": label,
+                    "users": users,
+                    "share": round(users / total_users, 4) if total_users else 0.0,
+                }
+            )
+
+        d1 = next((x["rate"] for x in overall if x["day"] == 1), None)
+        repurchase_rate = repeat_users / total_users if total_users else 0.0
+        avg_orders = sum(user_orders.values()) / total_users if total_users else 0.0
+        avg_gmv = sum(user_gmv.values()) / total_users if total_users else 0.0
+
+        return {
+            "type": "retention",
+            "window": {
+                "start": min_date.isoformat(),
+                "end": max_date.isoformat(),
+                "days": (max_date - min_date).days + 1,
+            },
+            "total_users": total_users,
+            "repurchase_rate": round(repurchase_rate, 4),
+            "repeat_users": repeat_users,
+            "avg_orders_per_user": round(avg_orders, 2),
+            "avg_gmv_per_user": round(avg_gmv, 2),
+            "d1_retention": d1,
+            "overall": overall,
+            "cohorts": cohorts,
+            "distribution": distribution,
+            "activity_distribution": activity_distribution,
+            "caveats": "演示数据每位用户固定 10 单，复购率天然偏高；真实业务需按自然周/月口径重算。",
+            "answer": (
+                f"{total_users} 个下单用户中，{repeat_users} 人产生复购，复购率 "
+                f"{repurchase_rate * 100:.1f}%；D1 回访率 "
+                f"{(d1 * 100 if d1 is not None else 0):.1f}%，人均 {avg_orders:.1f} 单、"
+                f"¥{avg_gmv:,.0f}。"
+            ),
+        }
+
+    # ---- 多维度对比 ----
+
+    def dimension_analysis(
+        self,
+        metric: str = "gmv",
+        dimension: str = "city",
+        current_days: int = 3,
+        baseline_days: int = 3,
+    ) -> dict[str, Any]:
+        """按城市/品类拆分指标，同时给出当前值、对比期、变化与贡献占比。"""
+        if metric not in METRICS:
+            raise ValueError(f"不支持的指标 {metric}，可选：{', '.join(METRICS)}")
+        if dimension not in ("city", "category"):
+            raise ValueError("dimension 只能是 city 或 category")
+
+        rows = run_query(
+            f"SELECT date, city, category, {metric} AS v FROM daily_metrics"
+        ).rows
+        if not rows:
+            return {"type": "dimension_analysis", "rows": [], "answer": "暂无数据。"}
+
+        dates = sorted({r["date"] for r in rows})
+        _, _, cur_dates = _window(dates, dates[-1], current_days, 0)
+        _, _, base_dates = _window(dates, dates[-1], baseline_days, current_days)
+        cur_rows = [r for r in rows if r["date"] in cur_dates]
+        base_rows = [r for r in rows if r["date"] in base_dates]
+        total_change = sum(r["v"] for r in cur_rows) - sum(r["v"] for r in base_rows)
+        total_current = sum(r["v"] for r in cur_rows)
+
+        grouped: dict[str, dict[str, float]] = defaultdict(lambda: {"current": 0.0, "baseline": 0.0})
+        for r in cur_rows:
+            grouped[r[dimension]]["current"] += r["v"]
+        for r in base_rows:
+            grouped[r[dimension]]["baseline"] += r["v"]
+
+        out = []
+        for name, g in grouped.items():
+            change = g["current"] - g["baseline"]
+            out.append(
+                {
+                    "name": name,
+                    "current": g["current"],
+                    "baseline": g["baseline"],
+                    "change": change,
+                    "share": _ratio(g["current"], total_current),
+                    "contribution_ratio": _ratio(change, total_change),
+                    "change_relative": _ratio(change, g["baseline"]),
+                }
+            )
+        out.sort(key=lambda x: x["current"], reverse=True)
+        for i, item in enumerate(out, start=1):
+            item["rank"] = i
+
+        top = out[0] if out else None
+        return {
+            "type": "dimension_analysis",
+            "metric": metric,
+            "metric_label": METRICS[metric],
+            "dimension": dimension,
+            "current_period": {"start": min(cur_dates), "end": max(cur_dates), "days": current_days},
+            "baseline_period": {"start": min(base_dates), "end": max(base_dates), "days": baseline_days},
+            "total_current": total_current,
+            "total_change": total_change,
+            "rows": out,
+            "answer": (
+                f"{METRICS[metric]} 当前周期合计 "
+                f"{('¥' + format(total_current, ',.0f')) if metric == 'gmv' else format(total_current, ',.0f')}，"
+                f"变化 {(_signed_money(total_change)) if metric == 'gmv' else f'{total_change:+,.0f}'}。"
+                + (f"占比最高的是「{top['name']}」（{top['share'] * 100:.1f}%）。" if top else "")
+            ),
+        }
 
     def diagnose_anomaly(
         self,
@@ -172,37 +566,109 @@ class BusinessOpsAgent:
     # ---- A/B 实验分析 ----
 
     def analyze_experiment(self) -> dict[str, Any]:
-        """A/B 实验分析：control vs treatment 人均 GMV 差异 + 显著性检验。
+        """A/B 实验分析：主指标 + 显著性 + 置信区间 + 护栏 + 分流检查 + 决策建议。
 
-        用大样本 z 检验（Welch t-test 的正态近似）判断两组人均 GMV 差异是否显著。
+        主指标是人均 GMV；护栏指标是人均订单数与客单价。用大样本 z 检验
+        （Welch t-test 的正态近似）判断差异是否显著，并显式检查：
+        - SRM：实际分流是否符合 50/50
+        - 置信区间：效应大小是否稳定
+        - MDE：当前样本量能检测到的最小效应
+        - 护栏：主指标提升是否以牺牲其他指标为代价
+
+        只有「主指标显著提升 + 护栏通过 + 分流正常」才建议全量。
         """
         rows = run_query(
-            "SELECT u.experiment_group, o.user_id, SUM(o.gmv) AS gmv "
+            "SELECT u.experiment_group AS grp, o.user_id AS user_id, "
+            "SUM(o.gmv) AS gmv, COUNT(*) AS orders "
             "FROM user_orders o JOIN users u ON o.user_id = u.user_id "
-            "GROUP BY o.user_id, u.experiment_group"
+            "GROUP BY u.experiment_group, o.user_id",
+            max_rows=50_000,
         ).rows
-        control = [r["gmv"] for r in rows if r["experiment_group"] == "control"]
-        treatment = [r["gmv"] for r in rows if r["experiment_group"] == "treatment"]
-        if not control or not treatment:
+        groups: dict[str, list[dict[str, Any]]] = {"control": [], "treatment": []}
+        for r in rows:
+            if r["grp"] in groups:
+                groups[r["grp"]].append(r)
+        if not groups["control"] or not groups["treatment"]:
             return {"type": "ab_experiment", "answer": "缺少实验分组数据。"}
 
-        m1, m2 = mean(control), mean(treatment)
-        s1, s2 = stdev(control), stdev(treatment)
-        n1, n2 = len(control), len(treatment)
-        se = math.sqrt(s1 * s1 / n1 + s2 * s2 / n2)
-        # z = (treatment - control) / se：正值表示 treatment 更高
-        z = (m2 - m1) / se if se else 0.0
+        control = _group_stats(groups["control"])
+        treatment = _group_stats(groups["treatment"])
+        n1, n2 = control["n"], treatment["n"]
+
+        # 主指标：人均 GMV
+        se = math.sqrt(control["std_gmv"] ** 2 / n1 + treatment["std_gmv"] ** 2 / n2)
+        diff = treatment["avg_gmv"] - control["avg_gmv"]
+        z = diff / se if se else 0.0
         p = 2 * (1 - _norm_cdf(abs(z)))
         significant = p < 0.05
-        lift_abs = m2 - m1
-        lift_rel = lift_abs / m1 if m1 else 0.0
+        lift_rel = diff / control["avg_gmv"] if control["avg_gmv"] else 0.0
+        ci_low = diff - 1.96 * se
+        ci_high = diff + 1.96 * se
+
+        # 护栏指标：人均订单数、客单价（用户级 AOV）
+        guardrails = [
+            _guardrail(
+                "orders_per_user", "人均订单数",
+                control["avg_orders"], treatment["avg_orders"],
+                control["std_orders"], treatment["std_orders"], n1, n2,
+            ),
+            _guardrail(
+                "aov", "客单价",
+                control["avg_aov"], treatment["avg_aov"],
+                control["std_aov"], treatment["std_aov"], n1, n2,
+            ),
+        ]
+        srm = _srm(n1, n2)
+        mde_rel = (1.96 + 0.84) * se / control["avg_gmv"] if control["avg_gmv"] else 0.0
+        decision = _experiment_decision(significant, lift_rel, guardrails, srm)
 
         return {
             "type": "ab_experiment",
+            "experiment": {
+                "id": "exp_checkout_uplift_2026_09",
+                "name": "结算页改版实验",
+                "hypothesis": "简化结算路径可降低下单摩擦，从而提升人均 GMV。",
+                "primary_metric": "人均 GMV",
+                "guardrail_metrics": ["人均订单数", "客单价"],
+                "design": "用户级 50/50 随机分流",
+                "start": "2026-09-08",
+                "end": "2026-09-14",
+                "owner": "增长实验组",
+                "status": "已完成",
+                "alpha": 0.05,
+            },
             "metric": "人均 GMV",
-            "control": {"user_count": n1, "avg_gmv": m1, "std": s1, "total_gmv": sum(control)},
-            "treatment": {"user_count": n2, "avg_gmv": m2, "std": s2, "total_gmv": sum(treatment)},
-            "lift": {"absolute": lift_abs, "relative": lift_rel},
+            "sample": {
+                "total_users": n1 + n2,
+                "control_users": n1,
+                "treatment_users": n2,
+                "total_orders": control["total_orders"] + treatment["total_orders"],
+            },
+            "control": {
+                "user_count": n1,
+                "avg_gmv": control["avg_gmv"],
+                "std": control["std_gmv"],
+                "total_gmv": control["total_gmv"],
+                "avg_orders": control["avg_orders"],
+                "avg_aov": control["avg_aov"],
+            },
+            "treatment": {
+                "user_count": n2,
+                "avg_gmv": treatment["avg_gmv"],
+                "std": treatment["std_gmv"],
+                "total_gmv": treatment["total_gmv"],
+                "avg_orders": treatment["avg_orders"],
+                "avg_aov": treatment["avg_aov"],
+            },
+            "lift": {"absolute": diff, "relative": lift_rel},
+            "confidence_interval": {
+                "level": 0.95,
+                "low": ci_low,
+                "high": ci_high,
+                "low_relative": ci_low / control["avg_gmv"] if control["avg_gmv"] else 0.0,
+                "high_relative": ci_high / control["avg_gmv"] if control["avg_gmv"] else 0.0,
+                "excludes_zero": ci_low > 0 or ci_high < 0,
+            },
             "statistical_test": {
                 "method": "z-test（Welch t-test 大样本近似）",
                 "z": z,
@@ -210,10 +676,18 @@ class BusinessOpsAgent:
                 "significant": significant,
                 "alpha": 0.05,
             },
-            "answer": (
-                f"实验组（treatment）人均 GMV ¥{m2:,.0f}，对照组 ¥{m1:,.0f}，"
-                f"提升 {lift_rel * 100:.1f}%。"
-                f"{'差异显著（p=' + format(p, '.4f') + ' < 0.05），可判定实验有效。' if significant else '差异不显著（p=' + format(p, '.4f') + '），暂不能下结论。'}"
+            "power": {
+                "alpha": 0.05,
+                "power": 0.8,
+                "mde_relative": mde_rel,
+                "note": f"按当前样本量与方差，80% 把握能检测到约 {mde_rel * 100:.1f}% 的相对变化。",
+            },
+            "srm": srm,
+            "guardrails": guardrails,
+            "decision": decision,
+            "answer": _experiment_answer(
+                control["avg_gmv"], treatment["avg_gmv"], lift_rel, p,
+                significant, decision, srm,
             ),
         }
 
@@ -263,14 +737,15 @@ def _contributions(
     cur_rows: list[dict[str, Any]],
     base_rows: list[dict[str, Any]],
     key: Any,
+    value_key: str = "v",
 ) -> list[dict[str, Any]]:
     """按 key（city / category / (city,category)）分组，算两个周期贡献额与贡献占比。"""
     cur_map: dict[Any, float] = {}
     base_map: dict[Any, float] = {}
     for r in cur_rows:
-        cur_map[key(r)] = cur_map.get(key(r), 0.0) + r["v"]
+        cur_map[key(r)] = cur_map.get(key(r), 0.0) + r[value_key]
     for r in base_rows:
-        base_map[key(r)] = base_map.get(key(r), 0.0) + r["v"]
+        base_map[key(r)] = base_map.get(key(r), 0.0) + r[value_key]
 
     total_change = sum(cur_map.values()) - sum(base_map.values())
     denom = sum(abs(cur_map.get(k, 0.0) - base_map.get(k, 0.0)) for k in set(cur_map) | set(base_map))
@@ -329,3 +804,249 @@ def _compose_answer(
         sign = "拉动增长" if d["change"] >= 0 else "拖累"
         lines.append(f"  - {where}：{sign} ¥{abs(d['change']):,.0f}")
     return "\n".join(lines)
+
+
+# ---- 工作台总览 / 漏斗 / 实验的辅助函数 ----
+
+
+def _sum_metrics(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """把每日行汇总成核心指标合计。"""
+    return {
+        "impressions": float(sum(r.get("impressions", 0) for r in rows)),
+        "clicks": float(sum(r.get("clicks", 0) for r in rows)),
+        "orders": float(sum(r.get("orders", 0) for r in rows)),
+        "gmv": float(sum(r.get("gmv", 0) for r in rows)),
+    }
+
+
+def _ratio(numerator: float, denominator: float) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+def _safe_stdev(values: list[float]) -> float:
+    return stdev(values) if len(values) > 1 else 0.0
+
+
+def _kpi(
+    key: str,
+    label: str,
+    value: float,
+    baseline: float,
+    fmt: str,
+    trend: list[dict[str, Any]],
+    trend_key: str,
+    rate: bool = False,
+) -> dict[str, Any]:
+    """构造一个 KPI 卡片：当前值 + 对比期 + 变化 + 迷你趋势。"""
+    delta = value - baseline
+    return {
+        "key": key,
+        "label": label,
+        "value": round(value, 4),
+        "baseline": round(baseline, 4),
+        "delta": round(delta, 4),
+        "delta_relative": round(delta / baseline, 4) if baseline else 0.0,
+        "delta_type": "pp" if rate else "relative",
+        "format": fmt,
+        "good_direction": "up",
+        "trend": [{"date": t["date"], "value": round(t.get(trend_key, 0.0), 4)} for t in trend],
+    }
+
+
+def _top_dimension(rows: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
+    if not rows:
+        return None
+    grouped: dict[str, dict[str, float]] = defaultdict(lambda: {"gmv": 0.0, "orders": 0.0})
+    for r in rows:
+        grouped[r[key]]["gmv"] += r["gmv"]
+        grouped[r[key]]["orders"] += r["orders"]
+    name, g = max(grouped.items(), key=lambda kv: kv[1]["gmv"])
+    total_gmv = sum(v["gmv"] for v in grouped.values())
+    return {
+        "name": name,
+        "gmv": round(g["gmv"], 2),
+        "orders": int(g["orders"]),
+        "share": round(_ratio(g["gmv"], total_gmv), 4),
+    }
+
+
+def _signed_pct(value: float) -> str:
+    return f"{value * 100:+.1f}%"
+
+
+def _signed_money(value: float) -> str:
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}¥{abs(value):,.0f}"
+
+
+def _funnel_stages(totals: dict[str, int]) -> list[dict[str, Any]]:
+    specs = (("impressions", "曝光"), ("clicks", "点击"), ("orders", "下单"))
+    top = totals["impressions"]
+    prev: int | None = None
+    stages: list[dict[str, Any]] = []
+    for key, label in specs:
+        value = totals[key]
+        rate_prev = 1.0 if prev is None else _ratio(value, prev)
+        stages.append(
+            {
+                "key": key,
+                "label": label,
+                "value": value,
+                "rate_from_prev": round(rate_prev, 4),
+                "rate_from_top": round(_ratio(value, top), 4),
+                "drop_from_prev": round(1 - rate_prev, 4) if prev is not None else 0.0,
+            }
+        )
+        prev = value
+    return stages
+
+
+def _group_stats(items: list[dict[str, Any]]) -> dict[str, float]:
+    """实验分组统计：用户数、人均 GMV、订单数、客单价。"""
+    n = len(items)
+    gmvs = [float(x["gmv"]) for x in items]
+    orders = [float(x["orders"]) for x in items]
+    aovs = [g / o for g, o in zip(gmvs, orders) if o]
+    return {
+        "n": n,
+        "avg_gmv": mean(gmvs) if gmvs else 0.0,
+        "std_gmv": _safe_stdev(gmvs),
+        "total_gmv": sum(gmvs),
+        "total_orders": int(sum(orders)),
+        "avg_orders": mean(orders) if orders else 0.0,
+        "std_orders": _safe_stdev(orders),
+        "avg_aov": mean(aovs) if aovs else 0.0,
+        "std_aov": _safe_stdev(aovs),
+    }
+
+
+def _guardrail(
+    key: str,
+    label: str,
+    control: float,
+    treatment: float,
+    control_std: float,
+    treatment_std: float,
+    n1: int,
+    n2: int,
+) -> dict[str, Any]:
+    """护栏指标：组间差异 + 显著性 + 是否出现负向回退。"""
+    diff = treatment - control
+    relative = diff / control if control else 0.0
+    se = math.sqrt(control_std ** 2 / n1 + treatment_std ** 2 / n2)
+    z = diff / se if se else 0.0
+    p = 2 * (1 - _norm_cdf(abs(z)))
+    if relative < -0.05 and p < 0.05:
+        status, passed, level = "未通过", False, "critical"
+    elif relative < 0 and p < 0.05:
+        status, passed, level = "预警", True, "warning"
+    else:
+        status, passed, level = "通过", True, "good"
+    return {
+        "key": key,
+        "label": label,
+        "control": round(control, 4),
+        "treatment": round(treatment, 4),
+        "diff": round(diff, 4),
+        "relative": round(relative, 4),
+        "p_value": round(p, 4),
+        "status": status,
+        "pass": passed,
+        "level": level,
+    }
+
+
+def _srm(n1: int, n2: int) -> dict[str, Any]:
+    """样本比例失衡检查（SRM）：卡方拟合优度，df=1。"""
+    total = n1 + n2
+    if total == 0:
+        return {"pass": False, "p_value": 0.0, "note": "无样本"}
+    expected = total / 2
+    chi2 = ((n1 - expected) ** 2 + (n2 - expected) ** 2) / expected
+    p = 2 * (1 - _norm_cdf(math.sqrt(chi2)))
+    return {
+        "method": "卡方拟合优度检验（df=1）",
+        "control": n1,
+        "treatment": n2,
+        "observed_ratio": round(n1 / total, 4),
+        "expected_ratio": 0.5,
+        "chi_square": round(chi2, 4),
+        "p_value": round(p, 4),
+        "pass": p >= 0.001,
+        "note": "p < 0.001 视为分流异常，实验结论不可用。" if p < 0.001 else "分流比例正常。",
+    }
+
+
+def _experiment_decision(
+    significant: bool,
+    lift_rel: float,
+    guardrails: list[dict[str, Any]],
+    srm: dict[str, Any],
+) -> dict[str, Any]:
+    """把统计结果翻译成产品/业务能执行的建议。"""
+    failures = [g["label"] for g in guardrails if not g["pass"]]
+    if not srm["pass"]:
+        return {
+            "status": "blocked",
+            "label": "不可用：分流异常",
+            "summary": "样本比例不符合 50/50 设计，先排查分流与埋点，暂不解读实验结果。",
+            "rationale": [f"SRM p 值 {srm['p_value']:.4f} < 0.001"],
+            "next_steps": ["检查分流 SDK / 实验配置", "核对曝光与下单埋点是否漏报", "修复后重跑实验"],
+        }
+    if not significant:
+        return {
+            "status": "hold",
+            "label": "继续观测",
+            "summary": "主指标差异不显著，当前样本不足以支持全量决策。",
+            "rationale": [f"主指标提升 {lift_rel * 100:+.1f}%，p ≥ 0.05"],
+            "next_steps": ["延长实验周期或扩大样本", "复核指标口径与异常值", "评估是否值得继续投入"],
+        }
+    if lift_rel > 0 and not failures:
+        return {
+            "status": "ship",
+            "label": "建议全量",
+            "summary": "主指标显著提升，且护栏指标未出现负向回退。",
+            "rationale": [
+                f"主指标提升 {lift_rel * 100:+.1f}%，p < 0.05",
+                "分流比例正常，护栏指标通过",
+            ],
+            "next_steps": ["灰度放量并监控护栏", "固化实验结论到指标知识库", "纳入下一轮经营复盘"],
+        }
+    if lift_rel > 0 and failures:
+        return {
+            "status": "canary",
+            "label": "建议灰度观察",
+            "summary": "主指标提升，但存在护栏指标回退，直接全量有业务风险。",
+            "rationale": [f"主指标提升 {lift_rel * 100:+.1f}%", f"护栏异常：{'、'.join(failures)}"],
+            "next_steps": ["小流量灰度并设置止损线", "定位护栏回退原因", "确认可接受后再放量"],
+        }
+    return {
+        "status": "stop",
+        "label": "建议停止",
+        "summary": "主指标显著下降，不建议继续推广该方案。",
+        "rationale": [f"主指标变化 {lift_rel * 100:+.1f}%，p < 0.05"],
+        "next_steps": ["回滚实验方案", "复盘假设与实验设计", "提出下一版优化假设"],
+    }
+
+
+def _experiment_answer(
+    control_gmv: float,
+    treatment_gmv: float,
+    lift_rel: float,
+    p: float,
+    significant: bool,
+    decision: dict[str, Any],
+    srm: dict[str, Any],
+) -> str:
+    base = (
+        f"实验组（treatment）人均 GMV ¥{treatment_gmv:,.0f}，"
+        f"对照组 ¥{control_gmv:,.0f}，变化 {lift_rel * 100:+.1f}%。"
+    )
+    if significant:
+        base += f"差异显著（p={p:.4f} < 0.05）。"
+    else:
+        base += f"差异不显著（p={p:.4f}），暂不能下结论。"
+    if not srm["pass"]:
+        base += " 但样本比例异常（SRM p<0.001），结论不可用。"
+    base += f"决策建议：{decision['label']}。"
+    return base
