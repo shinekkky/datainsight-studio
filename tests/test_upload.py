@@ -66,6 +66,23 @@ def test_dynamic_schema_context_contains_uploaded_table() -> None:
     assert "joined" in ctx
 
 
+def test_upload_rejects_duplicate_or_empty_headers() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        ingest_csv("bad.csv", b"a,a\n1,2\n")
+    with pytest.raises(ValueError):
+        ingest_csv("bad.csv", b"a,,c\n1,2,3\n")
+
+
+def test_upload_converts_nan_and_invalid_numbers_to_null() -> None:
+    info = ingest_csv("dirty.csv", b"id,amount\n1,NaN\n2,Infinity\n3,5\n")
+    rows = execute_query(f'SELECT amount FROM "{info["table_name"]}" ORDER BY id')
+    assert rows[0]["amount"] is None
+    assert rows[1]["amount"] is None
+    assert rows[2]["amount"] == 5
+
+
 def test_execute_query_blocks_writes_to_uploaded_table() -> None:
     from backend.tools.sql_executor import UnsafeQueryError
 

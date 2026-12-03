@@ -19,11 +19,81 @@ from typing import Any
 # 指标分类：用于指标中心筛选与报告分组
 CATEGORIES: tuple[str, ...] = ("核心规模", "转化效率", "用户价值", "实验评估", "质量与运营")
 
+# 口径治理信息（V1.0 统一登记；变更历史从纳入指标中心开始记录）
+CATALOG_VERSION = "V1.0"
+CATALOG_UPDATED_AT = "2026-11-24"
+
+_CATEGORY_SCENARIOS: dict[str, list[str]] = {
+    "核心规模": ["经营总览与趋势", "异动贡献度拆解", "多维对比"],
+    "转化效率": ["转化漏斗", "异动诊断", "实验主指标与护栏评估"],
+    "用户价值": ["留存复购", "用户/商家分层", "A/B 实验主指标"],
+    "实验评估": ["A/B 实验有效性判断", "实验复盘报告"],
+    "质量与运营": ["评测与质量看板", "产品迭代评估"],
+}
+
+_CATEGORY_PERIODS: dict[str, str] = {
+    "核心规模": "日（演示数据窗口 7 天）",
+    "转化效率": "日（演示数据窗口 7 天，先汇总再相除）",
+    "用户价值": "日 / 7 日窗口（按指标定义）",
+    "实验评估": "实验周期（结束后 T+1）",
+    "质量与运营": "实时 / 按日（随埋点更新）",
+}
+
+
+def _metric_type(metric: dict[str, Any]) -> str:
+    """按单位与公式粗分指标类型，仅用于指标中心展示与检索。"""
+    if metric["category"] == "实验评估":
+        return "统计指标"
+    if metric["category"] == "质量与运营":
+        return "运营指标"
+    if metric["unit"] == "%":
+        return "比率指标"
+    if "/" in metric["unit"] or "/" in metric["formula"]:
+        return "派生指标"
+    return "规模指标"
+
+
+def _split_formula(formula: str) -> tuple[str, str]:
+    """从公式拆出分子/分母；无法拆分时分子为公式、分母为空。"""
+    if "/" in formula:
+        numerator, denominator = formula.split("/", 1)
+        return numerator.strip(), denominator.strip()
+    return formula.strip(), ""
+
+
+def _enrich_metric(metric: dict[str, Any]) -> dict[str, Any]:
+    """在原始口径上补齐治理字段；不改变任何计算公式。"""
+    numerator, denominator = _split_formula(metric["formula"])
+    return {
+        **metric,
+        "metric_type": _metric_type(metric),
+        "period": _CATEGORY_PERIODS.get(metric["category"], "日"),
+        "numerator": metric.get("numerator") or numerator,
+        "denominator": metric.get("denominator") or denominator,
+        "time_window": metric.get("time_window") or _CATEGORY_PERIODS.get(metric["category"], "日"),
+        "unit_note": metric.get("unit_note") or metric["unit"],
+        "version": CATALOG_VERSION,
+        "updated_at": CATALOG_UPDATED_AT,
+        "scenarios": list(_CATEGORY_SCENARIOS.get(metric["category"], [])),
+        # 这是指标纳入目录时的静态登记记录，不是从版本库生成的真实变更历史。
+        "change_history": [
+            {
+                "version": CATALOG_VERSION,
+                "date": CATALOG_UPDATED_AT,
+                "change": "纳入指标中心：统一名称、公式、数据源与口径注意事项，并接入问答 RAG、报告与评测。",
+                "owner": metric["owner"],
+                "type": "static_registration",
+            }
+        ],
+        "change_history_note": "静态登记记录，不代表真实的指标版本变更历史。",
+    }
+
 METRIC_CATALOG: list[dict[str, Any]] = [
     {
         "key": "gmv",
         "name": "GMV",
-        "aliases": ("成交总额", "交易额", "销售额", "营收"),
+        # 「营收」不是 GMV 的同义词：营收应按支付成功流水口径统计，见 revenue。
+        "aliases": ("成交总额", "交易额", "销售额"),
         "category": "核心规模",
         "definition": "统计周期内所有成交订单的商品交易总额，单位为元。演示数据中为本地生活平台到店业务的成交金额。",
         "formula": "SUM(daily_metrics.gmv)",
@@ -144,26 +214,36 @@ METRIC_CATALOG: list[dict[str, Any]] = [
         "name": "人均 GMV",
         "aliases": ("ARPU", "人均消费", "人均成交额"),
         "category": "用户价值",
-        "definition": "统计周期内 GMV 除以去重用户数，是 A/B 实验的核心主指标。",
-        "formula": "SUM(user_orders.gmv) / COUNT(DISTINCT user_orders.user_id)",
-        "source": "user_orders / users",
+        "definition": (
+            "统计周期内 GMV 除以实验分流的全部用户数，是 A/B 实验的核心主指标。"
+            "未下单用户必须留在分母中（GMV 记 0），否则会产生选择偏差。"
+        ),
+        "formula": (
+            "SUM(orders.total_amount WHERE pay_status='success') / "
+            "COUNT(DISTINCT experiment_assignments.user_id)"
+        ),
+        "source": "experiment_assignments / orders",
         "grain": "用户 × 实验分组",
         "unit": "元/人",
         "dimensions": ("experiment_group", "city", "category"),
         "owner": "增长实验组",
         "freshness": "T+1",
         "status": "certified",
-        "caveats": "分母是下单用户数，不是曝光用户数；不能把未下单用户算进来。",
+        "caveats": (
+            "实验口径的分母是全部随机分流用户（含未下单）；"
+            "业务看板若按下单用户计算 ARPU，必须明确标注为「下单用户 ARPU」，两者不可混用。"
+        ),
         "related": ("gmv", "ab_lift", "aov"),
     },
     {
         "key": "repurchase_rate",
         "name": "复购率",
-        "aliases": ("复购", "重复购买率", "留存率"),
+        # 「留存率」不是复购率：留存看回访，复购看重复成交，不能互为别名。
+        "aliases": ("复购", "重复购买率"),
         "category": "用户价值",
         "definition": "统计周期内下单次数 ≥ 2 的用户占全部下单用户的比例。演示数据用 7 天窗口。",
         "formula": "COUNT(user_id WHERE order_count >= 2) / COUNT(DISTINCT user_id)",
-        "source": "user_orders",
+        "source": "user_orders（order_id / order_count）",
         "grain": "用户 × 7 日窗口",
         "unit": "%",
         "dimensions": ("city", "category"),
@@ -175,8 +255,8 @@ METRIC_CATALOG: list[dict[str, Any]] = [
     },
     {
         "key": "active_users",
-        "name": "下单用户数",
-        "aliases": ("活跃用户", "用户数", "成交用户数", "DAU"),
+        "name": "活跃用户（下单口径）",
+        "aliases": ("活跃用户", "下单用户数", "成交用户数"),
         "category": "核心规模",
         "definition": "统计周期内至少产生一笔成交订单的去重用户数。",
         "formula": "COUNT(DISTINCT user_orders.user_id)",
@@ -187,8 +267,48 @@ METRIC_CATALOG: list[dict[str, Any]] = [
         "owner": "用户运营组",
         "freshness": "T+1",
         "status": "certified",
-        "caveats": "本指标是「成交活跃」口径，不是 App 启动 DAU。",
+        "caveats": "本指标是「成交活跃」口径，不是 App 启动 DAU；不要把 DAU 当作同义词使用。",
         "related": ("arpu", "repurchase_rate"),
+    },
+    {
+        "key": "revenue",
+        "name": "营收",
+        "aliases": ("收入", "营收", "支付金额"),
+        "category": "核心规模",
+        "definition": "统计周期内支付成功的资金流水金额，按 payments.pay_status='success' 统计。",
+        "formula": "SUM(payments.pay_amount WHERE pay_status='success')",
+        "source": "payments",
+        "grain": "日期 × 支付流水",
+        "unit": "元",
+        "dimensions": ("date", "pay_method", "city"),
+        "owner": "财务数据组",
+        "freshness": "T+1",
+        "status": "certified",
+        "caveats": (
+            "营收与 GMV 不是同义词：GMV 是成交总额，营收以资金到账为准；"
+            "本口径未扣除退款，净营收需再减 refund_amount。"
+        ),
+        "related": ("gmv", "orders"),
+    },
+    {
+        "key": "retention",
+        "name": "留存率",
+        "aliases": ("留存", "回访率", "D1 留存"),
+        "category": "用户价值",
+        "definition": "按首次活跃/首单日期分 cohort，统计第 N 天仍有行为的用户占该 cohort 的比例。",
+        "formula": "COUNT(DISTINCT retained.user_id) / COUNT(DISTINCT cohort.user_id)",
+        "source": "user_orders（order_date）/ events（event_time）",
+        "grain": "cohort × 留存天数",
+        "unit": "%",
+        "dimensions": ("date", "city"),
+        "owner": "用户运营组",
+        "freshness": "T+1",
+        "status": "watch",
+        "caveats": (
+            "演示数据用 user_orders 近似回访行为，每位用户固定 10 单，留存率会偏高；"
+            "真实留存应基于 sessions / events 的去重活跃用户。"
+        ),
+        "related": ("active_users", "repurchase_rate"),
     },
     {
         "key": "ab_lift",
@@ -196,8 +316,11 @@ METRIC_CATALOG: list[dict[str, Any]] = [
         "aliases": ("提升幅度", "lift", "实验增益"),
         "category": "实验评估",
         "definition": "实验组主指标相对对照组的相对变化：(treatment - control) / control。",
-        "formula": "(mean(treatment_gmv) - mean(control_gmv)) / mean(control_gmv)",
-        "source": "user_orders / users",
+        "formula": (
+            "(mean(treatment_gmv) - mean(control_gmv)) / mean(control_gmv)，"
+            "均值按 experiment_assignments 的全部用户计算"
+        ),
+        "source": "experiment_assignments / orders",
         "grain": "实验 × 分组",
         "unit": "%",
         "dimensions": ("experiment_group", "city"),
@@ -332,7 +455,7 @@ _BY_KEY: dict[str, dict[str, Any]] = {m["key"]: m for m in METRIC_CATALOG}
 
 
 def list_metrics(query: str | None = None, category: str | None = None) -> list[dict[str, Any]]:
-    """返回指标列表，可按关键词和分类过滤。"""
+    """返回指标列表（含治理字段），可按关键词和分类过滤。"""
     out = METRIC_CATALOG
     if category:
         out = [m for m in out if m["category"] == category]
@@ -346,12 +469,13 @@ def list_metrics(query: str | None = None, category: str | None = None) -> list[
             or q in m["definition"].lower()
             or any(q in a.lower() for a in m["aliases"])
         ]
-    return out
+    return [_enrich_metric(m) for m in out]
 
 
 def get_metric(key: str) -> dict[str, Any] | None:
-    """按 key 取单个指标口径。"""
-    return _BY_KEY.get(key)
+    """按 key 取单个指标口径（含治理字段）。"""
+    metric = _BY_KEY.get(key)
+    return _enrich_metric(metric) if metric else None
 
 
 def matched_metrics(question: str, limit: int = 4) -> list[dict[str, Any]]:

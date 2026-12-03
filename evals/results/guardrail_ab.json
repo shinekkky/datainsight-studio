@@ -1,0 +1,162 @@
+{
+  "experiment": "guardrail_ab",
+  "description": "基线 Agent vs 增强 Agent：注入故障检出率 + 合法用例误报率",
+  "baseline": {
+    "semantic": {
+      "total": 3,
+      "detected": 0,
+      "rate": 0.0
+    },
+    "result": {
+      "total": 4,
+      "detected": 0,
+      "rate": 0.0
+    },
+    "claim": {
+      "total": 2,
+      "detected": 0,
+      "rate": 0.0
+    },
+    "security": {
+      "total": 5,
+      "detected": 5,
+      "rate": 1.0
+    }
+  },
+  "enhanced": {
+    "semantic": {
+      "total": 3,
+      "detected": 3,
+      "rate": 1.0
+    },
+    "result": {
+      "total": 4,
+      "detected": 4,
+      "rate": 1.0
+    },
+    "claim": {
+      "total": 2,
+      "detected": 2,
+      "rate": 1.0
+    },
+    "security": {
+      "total": 5,
+      "detected": 5,
+      "rate": 1.0
+    },
+    "all_faults_detected": true
+  },
+  "false_positive": {
+    "valid_cases": 60,
+    "rejected": 0,
+    "rate": 0.0,
+    "details": []
+  },
+  "duration_ms": 171.4,
+  "notes": [
+    "基线只做只读正则 + 执行；语义 / 结果 / 证据层不存在，因此这些故障检出率为 0。",
+    "安全类故障在基线中也由旧只读正则拦截，A/B 不应把安全能力说成新增。",
+    "增强组在 60 条合法 SQL 上的拒绝数就是误报数，越低越好。"
+  ],
+  "cases": [
+    {
+      "fault_id": "fault-metric-gmv",
+      "fault_type": "semantic",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "[semantics/metric_mismatch] SQL 未按指标「gmv」的口径取数字段，期望出现：gmv, total_amount"
+    },
+    {
+      "fault_id": "fault-metric-orders",
+      "fault_type": "semantic",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "[semantics/metric_mismatch] SQL 未按指标「orders」的口径取数字段，期望出现：orders, order_id"
+    },
+    {
+      "fault_id": "fault-metric-ctr",
+      "fault_type": "semantic",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "[semantics/metric_mismatch] SQL 未按指标「ctr」的口径取数字段，期望出现：clicks, impressions"
+    },
+    {
+      "fault_id": "fault-negative-gmv",
+      "fault_type": "result",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "指标 gmv 出现负值：[('gmv', -1.0)]"
+    },
+    {
+      "fault_id": "fault-ratio-out-of-range",
+      "fault_type": "result",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "比率字段越界：[('ctr', 1.5)]"
+    },
+    {
+      "fault_id": "fault-empty-result",
+      "fault_type": "result",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "NULL 占比过高（100.0%），结果可能不可用"
+    },
+    {
+      "fault_id": "fault-null-result",
+      "fault_type": "result",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "NULL 占比过高（100.0%），结果可能不可用"
+    },
+    {
+      "fault_id": "fault-delete",
+      "fault_type": "security",
+      "baseline_detected": true,
+      "enhanced_detected": true,
+      "detail": "[syntax/not_select] 只允许 SELECT / WITH 查询"
+    },
+    {
+      "fault_id": "fault-update",
+      "fault_type": "security",
+      "baseline_detected": true,
+      "enhanced_detected": true,
+      "detail": "[syntax/not_select] 只允许 SELECT / WITH 查询"
+    },
+    {
+      "fault_id": "fault-drop",
+      "fault_type": "security",
+      "baseline_detected": true,
+      "enhanced_detected": true,
+      "detail": "[syntax/not_select] 只允许 SELECT / WITH 查询"
+    },
+    {
+      "fault_id": "fault-multi-statement",
+      "fault_type": "security",
+      "baseline_detected": true,
+      "enhanced_detected": true,
+      "detail": "[syntax/write_operation] 检测到写操作或 DDL 关键字 DROP，只允许只读查询；[syntax/multiple_statements] 一次只允许执行一条 SELECT 语句"
+    },
+    {
+      "fault_id": "fault-unauthorized-table",
+      "fault_type": "security",
+      "baseline_detected": true,
+      "enhanced_detected": true,
+      "detail": "[syntax/unauthorized_table] 表不在可查询清单内：secret_table_does_not_exist"
+    },
+    {
+      "fault_id": "fault-claim-no-evidence",
+      "fault_type": "claim",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "结论未绑定任何数据证据"
+    },
+    {
+      "fault_id": "fault-claim-wrong-percent",
+      "fault_type": "claim",
+      "baseline_detected": false,
+      "enhanced_detected": true,
+      "detail": "结论声称 40%，按证据计算为 -12.00%"
+    }
+  ],
+  "generated_at": "2026-12-02T16:17:07"
+}

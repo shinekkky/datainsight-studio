@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from statistics import mean, stdev
 from typing import Any
 
 from backend.tools.sql_executor import run_query
 
 """经营分析 Agent：把「数据查出来」升级成「把数据分析清楚」。
+
+所有规则化汇总都显式放宽行数上限并检查 truncated：分析结论必须基于完整
+数据集，不能悄悄用前 200 行算总账。数据量超过上限时宁可报错，也不返回
+基于截断数据的「看似完整」结论。
 
 与 SqlAgent（自然语言→SQL）分工：SqlAgent 负责把数据查出来，
 BusinessOpsAgent 负责规则化、可解释的业务分析——异动诊断、贡献度拆解、
@@ -26,6 +32,20 @@ METRICS: dict[str, str] = {
     "clicks": "点击量",
     "impressions": "曝光量",
 }
+
+# 规则化分析需要全量数据；超过这个上限说明底层数据规模已经超出演示假设，
+# 应改为 SQL 聚合而不是在 Python 里截断后求总和。
+_ANALYSIS_MAX_ROWS = 100_000
+
+
+def _analysis_query(sql: str, params: tuple[Any, ...] = (), label: str = "分析查询"):
+    """执行分析查询并要求结果未被截断；截断时明确失败而不是给出错误结论。"""
+    result = run_query(sql, params, max_rows=_ANALYSIS_MAX_ROWS)
+    if result.truncated:
+        raise RuntimeError(
+            f"{label} 返回行数超过 {_ANALYSIS_MAX_ROWS}，为避免基于截断数据得出结论，已停止分析。"
+        )
+    return result.rows
 
 
 @dataclass
@@ -47,10 +67,12 @@ class BusinessOpsAgent:
         与诊断接口共用同一份 daily_metrics 数据与窗口口径，避免首页和
         诊断页出现两个不一致的「最近 3 天」。
         """
-        rows = run_query(
+        current_days, baseline_days = _validate_window(current_days, baseline_days)
+        rows = _analysis_query(
             "SELECT date, city, category, impressions, clicks, orders, gmv "
-            "FROM daily_metrics"
-        ).rows
+            "FROM daily_metrics",
+            label="经营总览",
+        )
         if not rows:
             return {"type": "overview", "answer": "暂无数据。", "kpis": [], "trend": []}
 
@@ -147,11 +169,7 @@ class BusinessOpsAgent:
             "top_category": top_category,
             "anomaly_preview": preview,
             "insight": insight,
-            "data_quality": {
-                "source": "合成演示数据",
-                "row_count": len(rows),
-                "note": "数据为项目演示用合成数据，所有结论仅用于功能与评测展示，不代表真实业务表现。",
-            },
+            "data_quality": _data_quality(len(rows), dates[0], dates[-1]),
         }
 
     # ---- 转化漏斗 ----
@@ -160,10 +178,13 @@ class BusinessOpsAgent:
         """曝光 → 点击 → 下单转化漏斗，并定位转化损耗最大的环节。"""
         if dimension not in (None, "city", "category"):
             raise ValueError("dimension 只能是 city / category / 空")
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
+            raise ValueError("days 必须是 1..90 的整数")
 
-        rows = run_query(
-            "SELECT date, city, category, impressions, clicks, orders FROM daily_metrics"
-        ).rows
+        rows = _analysis_query(
+            "SELECT date, city, category, impressions, clicks, orders FROM daily_metrics",
+            label="转化漏斗",
+        )
         if not rows:
             return {"type": "funnel", "stages": [], "answer": "暂无漏斗数据。"}
 
@@ -229,11 +250,13 @@ class BusinessOpsAgent:
         数据来自 user_orders 明细。演示数据每位用户固定 10 单，因此复购率
         天然偏高——这在报告里必须明确标注，不能包装成真实业务留存。
         """
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
+            raise ValueError("days 必须是 1..90 的整数")
         # 明细分析需要全量用户订单，显式放宽行数上限（默认 200 行是给 LLM 查询的保护）
-        rows = run_query(
+        rows = _analysis_query(
             "SELECT user_id, order_date, gmv FROM user_orders",
-            max_rows=50_000,
-        ).rows
+            label="留存/复购",
+        )
         if not rows:
             return {"type": "retention", "cohorts": [], "answer": "暂无用户订单数据。"}
 
@@ -373,10 +396,12 @@ class BusinessOpsAgent:
             raise ValueError(f"不支持的指标 {metric}，可选：{', '.join(METRICS)}")
         if dimension not in ("city", "category"):
             raise ValueError("dimension 只能是 city 或 category")
+        current_days, baseline_days = _validate_window(current_days, baseline_days)
 
-        rows = run_query(
-            f"SELECT date, city, category, {metric} AS v FROM daily_metrics"
-        ).rows
+        rows = _analysis_query(
+            f"SELECT date, city, category, {metric} AS v FROM daily_metrics",
+            label="多维度对比",
+        )
         if not rows:
             return {"type": "dimension_analysis", "rows": [], "answer": "暂无数据。"}
 
@@ -447,10 +472,12 @@ class BusinessOpsAgent:
         """
         if metric not in METRICS:
             raise ValueError(f"不支持的指标 {metric}，可选：{', '.join(METRICS)}")
+        current_days, baseline_days = _validate_window(current_days, baseline_days)
 
-        rows = run_query(
-            f"SELECT date, city, category, {metric} AS v FROM daily_metrics"
-        ).rows
+        rows = _analysis_query(
+            f"SELECT date, city, category, {metric} AS v FROM daily_metrics",
+            label="异动诊断",
+        )
         if not rows:
             return {"type": "anomaly_diagnosis", "metric": metric, "answer": "无数据可诊断。"}
 
@@ -507,9 +534,10 @@ class BusinessOpsAgent:
 
     def segment_users(self) -> dict[str, Any]:
         """用户分层：按累计 GMV 分三档（高/中/低价值），看价值集中度。"""
-        rows = run_query(
-            "SELECT user_id, SUM(gmv) AS gmv FROM user_orders GROUP BY user_id ORDER BY gmv DESC"
-        ).rows
+        rows = _analysis_query(
+            "SELECT user_id, SUM(gmv) AS gmv FROM user_orders GROUP BY user_id ORDER BY gmv DESC",
+            label="用户分层",
+        )
         if not rows:
             return {"type": "user_segmentation", "answer": "无用户数据。"}
 
@@ -532,11 +560,12 @@ class BusinessOpsAgent:
 
     def segment_shops(self) -> dict[str, Any]:
         """商家分层：按 GMV 排序，看头部商家集中度（帕累托）。"""
-        rows = run_query(
+        rows = _analysis_query(
             "SELECT s.shop_name, s.city, s.category, SUM(o.gmv) AS gmv "
             "FROM user_orders o JOIN shops s ON o.shop_id = s.shop_id "
-            "GROUP BY s.shop_id ORDER BY gmv DESC"
-        ).rows
+            "GROUP BY s.shop_id ORDER BY gmv DESC",
+            label="商家分层",
+        )
         if not rows:
             return {"type": "shop_segmentation", "answer": "无商家数据。"}
 
@@ -568,34 +597,44 @@ class BusinessOpsAgent:
     def analyze_experiment(self) -> dict[str, Any]:
         """A/B 实验分析：主指标 + 显著性 + 置信区间 + 护栏 + 分流检查 + 决策建议。
 
-        主指标是人均 GMV；护栏指标是人均订单数与客单价。用大样本 z 检验
-        （Welch t-test 的正态近似）判断差异是否显著，并显式检查：
-        - SRM：实际分流是否符合 50/50
-        - 置信区间：效应大小是否稳定
-        - MDE：当前样本量能检测到的最小效应
-        - 护栏：主指标提升是否以牺牲其他指标为代价
+        样本基数必须来自**完整随机分流用户**（experiment_assignments），
+        再用 LEFT JOIN 关联成功支付订单：未下单用户 GMV / 订单数为 0。
+        只统计「有订单的用户」会把未转化用户从分母里删掉，制造选择偏差，
+        本实现明确避免这一点。
 
+        主指标是全部随机分流用户的人均 GMV；护栏指标是人均订单数与客单价。
         只有「主指标显著提升 + 护栏通过 + 分流正常」才建议全量。
         """
-        rows = run_query(
-            "SELECT u.experiment_group AS grp, o.user_id AS user_id, "
-            "SUM(o.gmv) AS gmv, COUNT(*) AS orders "
-            "FROM user_orders o JOIN users u ON o.user_id = u.user_id "
-            "GROUP BY u.experiment_group, o.user_id",
-            max_rows=50_000,
-        ).rows
+        rows, assignment_source = _experiment_assignment_rows()
+        if not rows:
+            return {
+                "type": "ab_experiment",
+                "status": "insufficient_data",
+                "assignment_source": assignment_source,
+                "answer": (
+                    "缺少完整的实验随机分流数据（experiment_assignments），"
+                    "无法进行无偏的 A/B 分析。"
+                ),
+            }
         groups: dict[str, list[dict[str, Any]]] = {"control": [], "treatment": []}
         for r in rows:
             if r["grp"] in groups:
                 groups[r["grp"]].append(r)
         if not groups["control"] or not groups["treatment"]:
-            return {"type": "ab_experiment", "answer": "缺少实验分组数据。"}
+            return {
+                "type": "ab_experiment",
+                "status": "insufficient_data",
+                "assignment_source": assignment_source,
+                "answer": "缺少实验对照组或实验组数据。",
+            }
 
         control = _group_stats(groups["control"])
         treatment = _group_stats(groups["treatment"])
         n1, n2 = control["n"], treatment["n"]
+        no_order_users = sum(1 for r in groups["control"] + groups["treatment"] if not r["orders"])
+        config = _experiment_config()
 
-        # 主指标：人均 GMV
+        # 主指标：人均 GMV（分母 = 全部随机分流用户，含未下单用户）
         se = math.sqrt(control["std_gmv"] ** 2 / n1 + treatment["std_gmv"] ** 2 / n2)
         diff = treatment["avg_gmv"] - control["avg_gmv"]
         z = diff / se if se else 0.0
@@ -605,7 +644,7 @@ class BusinessOpsAgent:
         ci_low = diff - 1.96 * se
         ci_high = diff + 1.96 * se
 
-        # 护栏指标：人均订单数、客单价（用户级 AOV）
+        # 护栏指标：人均订单数、客单价（仅对下单用户的用户级 AOV）
         guardrails = [
             _guardrail(
                 "orders_per_user", "人均订单数",
@@ -615,7 +654,8 @@ class BusinessOpsAgent:
             _guardrail(
                 "aov", "客单价",
                 control["avg_aov"], treatment["avg_aov"],
-                control["std_aov"], treatment["std_aov"], n1, n2,
+                control["std_aov"], treatment["std_aov"],
+                control["aov_n"], treatment["aov_n"],
             ),
         ]
         srm = _srm(n1, n2)
@@ -624,18 +664,19 @@ class BusinessOpsAgent:
 
         return {
             "type": "ab_experiment",
+            "assignment_source": assignment_source,
             "experiment": {
-                "id": "exp_checkout_uplift_2026_09",
-                "name": "结算页改版实验",
-                "hypothesis": "简化结算路径可降低下单摩擦，从而提升人均 GMV。",
-                "primary_metric": "人均 GMV",
+                "id": config["experiment_id"],
+                "name": config["name"],
+                "hypothesis": config["hypothesis"],
+                "primary_metric": "人均 GMV（全部随机分流用户）",
                 "guardrail_metrics": ["人均订单数", "客单价"],
-                "design": "用户级 50/50 随机分流",
-                "start": "2026-09-08",
-                "end": "2026-09-14",
-                "owner": "增长实验组",
-                "status": "已完成",
-                "alpha": 0.05,
+                "design": "用户级 50/50 随机分流（含未下单用户）",
+                "start": config["start_date"],
+                "end": config["end_date"],
+                "owner": config["owner"],
+                "status": config["status_label"],
+                "alpha": config["alpha"],
             },
             "metric": "人均 GMV",
             "sample": {
@@ -643,6 +684,8 @@ class BusinessOpsAgent:
                 "control_users": n1,
                 "treatment_users": n2,
                 "total_orders": control["total_orders"] + treatment["total_orders"],
+                "no_order_users": no_order_users,
+                "assignment_source": assignment_source,
             },
             "control": {
                 "user_count": n1,
@@ -685,11 +728,82 @@ class BusinessOpsAgent:
             "srm": srm,
             "guardrails": guardrails,
             "decision": decision,
+            "caveats": (
+                "样本为合成演示数据；分流以 experiment_assignments 为准，"
+                "未下单用户计入分母。真实实验还需检查曝光口径、埋点漏报与多重比较。"
+            ),
             "answer": _experiment_answer(
                 control["avg_gmv"], treatment["avg_gmv"], lift_rel, p,
-                significant, decision, srm,
+                significant, decision, srm, no_order_users,
             ),
         }
+
+
+_EXPERIMENT_ID = "exp_checkout_uplift_2026_09"
+
+
+def _experiment_assignment_rows() -> tuple[list[dict[str, Any]], str]:
+    """按完整随机分流样本取实验数据。
+
+    关键：以 experiment_assignments 为左表，LEFT JOIN 成功支付订单。
+    没有订单的用户仍然保留一行（gmv=0, orders=0），否则未转化用户会被
+    从实验分母中删掉，产生「只统计有成交用户」的选择偏差。
+    """
+    sql = (
+        "SELECT a.variant AS grp, a.user_id AS user_id, "
+        "COALESCE(SUM(CASE WHEN o.pay_status = 'success' THEN o.total_amount ELSE 0 END), 0) AS gmv, "
+        "COALESCE(SUM(CASE WHEN o.pay_status = 'success' THEN 1 ELSE 0 END), 0) AS orders "
+        "FROM experiment_assignments a "
+        "LEFT JOIN orders o ON o.user_id = a.user_id "
+        "WHERE a.experiment_id = ? "
+        "GROUP BY a.variant, a.user_id"
+    )
+    try:
+        return _analysis_query(sql, (_EXPERIMENT_ID,), label="A/B 实验"), "experiment_assignments"
+    except sqlite3.OperationalError:
+        # 没有随机分流表时不能伪造用户级样本；明确标记数据不足。
+        return [], "unavailable"
+
+
+def _experiment_config() -> dict[str, Any]:
+    """从 experiments 表读实验配置；表缺失时使用明确的演示默认值。"""
+    default = {
+        "experiment_id": _EXPERIMENT_ID,
+        "name": "结算页改版实验",
+        "hypothesis": "简化结算路径可降低下单摩擦，从而提升人均 GMV。",
+        "start_date": "2026-09-08",
+        "end_date": "2026-09-14",
+        "owner": "增长实验组",
+        "alpha": 0.05,
+        "status_label": "已完成",
+    }
+    try:
+        rows = _analysis_query(
+            "SELECT * FROM experiments WHERE experiment_id = ?",
+            (_EXPERIMENT_ID,),
+            label="实验配置",
+        )
+    except sqlite3.Error:
+        return default
+    if not rows:
+        return default
+    row = rows[0]
+    status_map = {
+        "completed": "已完成",
+        "running": "进行中",
+        "draft": "草稿",
+        "stopped": "已停止",
+    }
+    return {
+        "experiment_id": row.get("experiment_id") or _EXPERIMENT_ID,
+        "name": row.get("name") or default["name"],
+        "hypothesis": row.get("hypothesis") or default["hypothesis"],
+        "start_date": row.get("start_date") or default["start_date"],
+        "end_date": row.get("end_date") or default["end_date"],
+        "owner": row.get("owner") or default["owner"],
+        "alpha": float(row.get("alpha") or 0.05),
+        "status_label": status_map.get(row.get("status") or "", row.get("status") or "未知"),
+    }
 
 
 def _tier_segments(
@@ -722,11 +836,26 @@ def _norm_cdf(z: float) -> float:
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
+def _validate_window(current_days: int, baseline_days: int) -> tuple[int, int]:
+    """校验分析窗口参数：必须是正整数，且单边不超过 90 天。"""
+    for name, value in (("current_days", current_days), ("baseline_days", baseline_days)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 90:
+            raise ValueError(f"{name} 必须是 1..90 的整数")
+    return current_days, baseline_days
+
+
 def _window(
     dates: list[str], max_date: str, days: int, offset: int
 ) -> tuple[str, str, set[str]]:
-    """从 max_date 往前数 offset 天开始，取 days 天的窗口。返回 (start, end, 日期集合)。"""
+    """从 max_date 往前数 offset 天开始，取 days 天的窗口。返回 (start, end, 日期集合)。
+
+    数据不足时明确报错，避免用越界索引得到重叠窗口却当成两个独立周期。
+    """
     idx = len(dates) - 1 - offset
+    if idx < 0:
+        raise ValueError(
+            f"数据只有 {len(dates)} 天，无法提供 offset={offset} 的对比窗口"
+        )
     end = dates[idx]
     start = dates[max(0, idx - days + 1)]
     window = set(dates[max(0, idx - days + 1) : idx + 1])
@@ -823,6 +952,75 @@ def _ratio(numerator: float, denominator: float) -> float:
     return numerator / denominator if denominator else 0.0
 
 
+def _data_quality(row_count: int, start: str | None, end: str | None) -> dict[str, Any]:
+    """数据可信度信息：最后更新时间、覆盖范围与状态。
+
+    V1.0 是单机演示，没有真实调度。这里按业务的 T+1 口径定义「应更新时间」：
+    数据覆盖到 end，则 T+1 06:00 应完成刷新。状态只看「当前时间距应更新时间」，
+    不因为写报告 / 埋点而改变，也不伪造实时数据。
+    """
+    coverage = f"{start} ~ {end}" if start and end else "—"
+    if row_count <= 0:
+        return {
+            "source": "合成演示数据",
+            "row_count": row_count,
+            "last_updated": None,
+            "status": "error",
+            "status_label": "异常",
+            "coverage": coverage,
+            "refresh_cadence": "T+1（演示数据为静态快照）",
+            "note": "数据表为空，请检查数据初始化。",
+        }
+    if not start or not end:
+        return {
+            "source": "合成演示数据",
+            "row_count": row_count,
+            "last_updated": None,
+            "status": "error",
+            "status_label": "异常",
+            "coverage": coverage,
+            "refresh_cadence": "T+1（演示数据为静态快照）",
+            "note": "无法确认数据覆盖范围。",
+        }
+
+    try:
+        refresh_at = datetime.combine(
+            date.fromisoformat(end) + timedelta(days=1), dt_time(6, 0)
+        )
+    except ValueError:
+        return {
+            "source": "合成演示数据",
+            "row_count": row_count,
+            "last_updated": None,
+            "status": "error",
+            "status_label": "异常",
+            "coverage": coverage,
+            "refresh_cadence": "T+1（演示数据为静态快照）",
+            "note": "数据日期格式异常，无法判断是否最新。",
+        }
+
+    last_updated = refresh_at.isoformat(timespec="seconds")
+    age_hours = (datetime.now() - refresh_at).total_seconds() / 3600
+    if age_hours > 48:
+        status, label = "delayed", "延迟"
+    else:
+        status, label = "normal", "正常"
+
+    return {
+        "source": "合成演示数据",
+        "row_count": row_count,
+        "last_updated": last_updated,
+        "status": status,
+        "status_label": label,
+        "coverage": coverage,
+        "refresh_cadence": "T+1（演示数据为静态快照）",
+        "note": (
+            f"数据覆盖 {start} ~ {end}，按 T+1 预计刷新时间 {last_updated.replace('T', ' ')}；"
+            "当前为静态演示数据，不会自动更新。"
+        ),
+    }
+
+
 def _safe_stdev(values: list[float]) -> float:
     return stdev(values) if len(values) > 1 else 0.0
 
@@ -917,6 +1115,9 @@ def _group_stats(items: list[dict[str, Any]]) -> dict[str, float]:
         "std_orders": _safe_stdev(orders),
         "avg_aov": mean(aovs) if aovs else 0.0,
         "std_aov": _safe_stdev(aovs),
+        # 客单价只在「有下单」的用户上有定义，检验样本量必须用 aov_n，
+        # 不能用包含未下单用户的 n，否则标准误会被严重低估。
+        "aov_n": len(aovs),
     }
 
 
@@ -933,6 +1134,8 @@ def _guardrail(
     """护栏指标：组间差异 + 显著性 + 是否出现负向回退。"""
     diff = treatment - control
     relative = diff / control if control else 0.0
+    n1 = max(1, int(n1))
+    n2 = max(1, int(n2))
     se = math.sqrt(control_std ** 2 / n1 + treatment_std ** 2 / n2)
     z = diff / se if se else 0.0
     p = 2 * (1 - _norm_cdf(abs(z)))
@@ -1037,10 +1240,12 @@ def _experiment_answer(
     significant: bool,
     decision: dict[str, Any],
     srm: dict[str, Any],
+    no_order_users: int = 0,
 ) -> str:
     base = (
-        f"实验组（treatment）人均 GMV ¥{treatment_gmv:,.0f}，"
-        f"对照组 ¥{control_gmv:,.0f}，变化 {lift_rel * 100:+.1f}%。"
+        f"按完整随机分流样本（含 {no_order_users} 位未下单用户）计算，"
+        f"实验组人均 GMV ¥{treatment_gmv:,.2f}，对照组 ¥{control_gmv:,.2f}，"
+        f"变化 {lift_rel * 100:+.1f}%。"
     )
     if significant:
         base += f"差异显著（p={p:.4f} < 0.05）。"

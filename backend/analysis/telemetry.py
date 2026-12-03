@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -60,7 +61,10 @@ def record_event(entry: dict[str, Any]) -> int:
         raise ValueError("event 不能为空")
     duration = entry.get("duration_ms")
     if duration is not None:
-        duration = max(0.0, float(duration))
+        duration = float(duration)
+        if not math.isfinite(duration):
+            raise ValueError("duration_ms 必须是有限数值")
+        duration = max(0.0, duration)
     conn = get_connection()
     try:
         _ensure_tables(conn)
@@ -170,13 +174,15 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
     # 埋点可能漏掉 task_started（例如旧版本页面或手工测试），
     # 若只用 started 作分母，完成率会超过 100%，反而不可信。
     denominator = max(started, finished, completed)
-    completion_rate = min(1.0, completed / denominator) if denominator else 0.0
+    # 无样本时必须返回 null，不能把「没有数据」伪装成 0%。
+    completion_rate = min(1.0, completed / denominator) if denominator else None
+    unfinished = max(0, started - finished)
     durations = [
         float(e["duration_ms"])
         for e in events
         if e["event"] == "task_completed" and e.get("duration_ms") is not None
     ]
-    avg_duration_ms = sum(durations) / len(durations) if durations else 0.0
+    avg_duration_ms = sum(durations) / len(durations) if durations else None
 
     # 功能使用：按模块统计完成的任务数
     module_counts: dict[str, int] = {}
@@ -189,27 +195,75 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
         for k, v in sorted(module_counts.items(), key=lambda kv: kv[1], reverse=True)
     ]
 
-    # SQL 执行成功率：只统计确实生成了 SQL / 返回了错误的请求
+    # SQL 各阶段独立统计：生成 / 校验 / 执行不能混成一个成功率。
+    sql_generated = count("sql_generated")
+    sql_generation_failed = count("sql_generation_failed")
+    validation_events = [
+        e for e in events if e["event"] in ("sql_validation_passed", "sql_validation_failed")
+    ]
+    validation_failed = count("sql_validation_failed")
+    validation_passed = count("sql_validation_passed")
+    validation_rate = (
+        validation_passed / len(validation_events) if validation_events else None
+    )
+    result_failed = count("result_validation_failed")
+
     sql_events = [e for e in events if e["event"] == "sql_executed"]
     sql_success = sum(1 for e in sql_events if e.get("status") == "success")
+    sql_failed = sum(1 for e in sql_events if e.get("status") != "success")
     sql_attempts = len(sql_events)
-    sql_success_rate = sql_success / sql_attempts if sql_attempts else 0.0
+    sql_success_rate = sql_success / sql_attempts if sql_attempts else None
 
     # 报告生成成功率
     report_events = [e for e in events if e["event"] == "report_generated"]
     report_success = sum(1 for e in report_events if e.get("status") == "success")
     report_attempts = len(report_events)
-    report_success_rate = report_success / report_attempts if report_attempts else 0.0
+    report_success_rate = report_success / report_attempts if report_attempts else None
 
-    # 满意度
+    # 满意度：无评分时返回 null；主动反馈存在选择偏差。
     ratings = [f["rating"] for f in feedback if f.get("rating") is not None]
     helpful_flags = [f["helpful"] for f in feedback if f.get("helpful") is not None]
-    csat = sum(ratings) / len(ratings) if ratings else 0.0
+    csat = sum(ratings) / len(ratings) if ratings else None
     helpful_rate = (
         sum(1 for h in helpful_flags if h == 1) / len(helpful_flags)
         if helpful_flags
-        else 0.0
+        else None
     )
+
+    # Token / 成本从实际模型调用落库的 agent_traces 聚合，而不是再记一份。
+    token_stats: dict[str, Any] = {
+        "traces": 0,
+        "total_tokens": 0,
+        "total_cost": None,
+        "avg_tokens": None,
+        "has_data": False,
+    }
+    try:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n, COUNT(total_tokens) AS n_tokens, "
+                "COALESCE(SUM(total_tokens), 0) AS tokens, "
+                "SUM(total_cost) AS cost FROM agent_traces WHERE created_at >= ?",
+                (since,),
+            ).fetchone()
+            if row:
+                traces = int(row["n"] or 0)
+                token_traces = int(row["n_tokens"] or 0)
+                tokens = int(row["tokens"] or 0)
+                token_stats = {
+                    "traces": traces,
+                    "token_traces": token_traces,
+                    "total_tokens": tokens if token_traces else None,
+                    "total_cost": round(float(row["cost"]), 6) if row["cost"] is not None else None,
+                    "avg_tokens": round(tokens / token_traces, 1) if token_traces else None,
+                    # 只有确实记录了 token 的 trace 才声称有 token 数据。
+                    "has_data": token_traces > 0,
+                }
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - Trace 表尚未创建时不影响产品指标
+        pass
 
     # 每日任务量
     daily: dict[str, dict[str, int]] = {}
@@ -239,37 +293,59 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
         for k, v in by_target.items()
     ]
 
+    def _round(value: float | None, digits: int) -> float | None:
+        return round(value, digits) if value is not None else None
+
     return {
         "window_days": days,
         "has_data": bool(events or feedback),
-        "task_completion_rate": round(completion_rate, 4),
+        "task_completion_rate": _round(completion_rate, 4),
         "tasks": {
             "started": started,
             "completed": completed,
             "failed": failed,
             "finished": finished,
+            "unfinished": unfinished,
             "denominator": denominator,
         },
-        "avg_task_duration_ms": round(avg_duration_ms, 1),
-        "sql_execution_success_rate": round(sql_success_rate, 4),
+        "avg_task_duration_ms": _round(avg_duration_ms, 1),
+        "request_total": started,
+        "data_completeness": _round(finished / started, 4) if started else None,
+        "sample_size": {
+            "events": len(events),
+            "feedback": len(feedback),
+            "tasks": denominator,
+        },
+        "sql_generated": sql_generated,
+        "sql_generation_failed": sql_generation_failed,
+        "sql_validation": {
+            "checked": len(validation_events),
+            "passed": validation_passed,
+            "failed": validation_failed,
+            "passed_rate": _round(validation_rate, 4),
+        },
+        "sql_execution_success_rate": _round(sql_success_rate, 4),
         "sql_executions": {
             "attempts": sql_attempts,
             "success": sql_success,
-            "failed": sql_attempts - sql_success,
+            "failed": sql_failed,
         },
+        "result_validation_failed": result_failed,
         "feature_usage": feature_usage,
-        "report_success_rate": round(report_success_rate, 4),
+        "report_success_rate": _round(report_success_rate, 4),
         "report_attempts": report_attempts,
         "report_success": report_success,
         "feedback_count": len(feedback),
-        "csat": round(csat, 2),
-        "helpful_rate": round(helpful_rate, 4),
+        "csat": _round(csat, 2),
+        "helpful_rate": _round(helpful_rate, 4),
         "feedback_by_target": feedback_by_target,
         "daily_tasks": daily_tasks,
         "recent_feedback": feedback[-10:][::-1],
+        "tokens": token_stats,
         "notes": [
             "演示环境事件量小，指标仅用于验证埋点链路与口径，不代表真实用户表现。",
-            "任务完成率按 task_completed / task_started 计算；无 started 事件时退回 completed / (completed + failed)。",
+            "无样本的指标返回 null（而非 0%），has_data 用于区分「无数据」与「真实为 0」。",
+            "任务完成率按 task_completed / 有终态的任务数计算；SQL 生成、校验、执行分别统计。",
             "CSAT 为 1-5 分均值；主动反馈存在选择偏差，需结合可用性测试解读。",
         ],
     }

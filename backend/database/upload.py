@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
 import sqlite3
 from datetime import datetime
@@ -22,17 +23,21 @@ SQL 引用上传表时一律用双引号包表名，避免非 ASCII / 关键字�
 
 _META_TABLE = "_meta_tables"  # 记录上传表的元信息，与数据表同库
 
-# 内置业务表：表名 → 显示名。业务/电商表由 seed_business / seed_ecommerce 生成
+# 内置业务表：表名 → 显示名。业务/电商表由 seed_business / seed_ecommerce 生成。
+# 电商表统一带 ec_ 前缀：products / orders 已留给本地生活平台的标准业务底座，
+# 同名不同义是指标口径混乱最常见的来源（见 migrate.py）。
 BUILTIN_TABLES = (
     ("daily_metrics", "本地生活每日指标"),
-    ("users", "用户（含实验分组）"),
+    ("users", "用户"),
     ("shops", "商家"),
-    ("user_orders", "订单明细"),
-    ("products", "电商商品"),
-    ("orders", "电商订单"),
-    ("traffic", "电商流量"),
-    ("ads", "电商广告"),
-    ("reviews", "电商评价"),
+    ("orders", "订单（标准）"),
+    ("payments", "支付流水"),
+    ("user_orders", "订单明细（兼容视图）"),
+    ("ec_products", "电商商品"),
+    ("ec_orders", "电商订单"),
+    ("ec_traffic", "电商流量"),
+    ("ec_ads", "电商广告"),
+    ("ec_reviews", "电商评价"),
 )
 
 
@@ -127,12 +132,14 @@ def _value_for_type(value: str, sql_type: str) -> Any:
         try:
             return int(value)
         except ValueError:
-            return value
+            return None
     if sql_type == "REAL":
         try:
-            return float(value)
+            number = float(value)
         except ValueError:
-            return value
+            return None
+        # NaN / Infinity 不是合法的业务数值，按缺失处理而不是写入脏数据。
+        return number if math.isfinite(number) else None
     return value
 
 
@@ -144,6 +151,13 @@ def ingest_csv(filename: str, content: bytes) -> dict[str, Any]:
     """
     text = content.decode("utf-8-sig") if content.startswith(b"\xef\xbb\xbf") else content.decode("utf-8", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
+    fieldnames = list(reader.fieldnames or [])
+    if not fieldnames:
+        raise ValueError("CSV 缺少表头")
+    if any(not str(name).strip() for name in fieldnames):
+        raise ValueError("CSV 表头存在空列名")
+    if len(set(fieldnames)) != len(fieldnames):
+        raise ValueError("CSV 表头存在重复列名")
     rows = list(reader)
     if not rows:
         raise ValueError("CSV 为空或无数据行")
@@ -174,6 +188,7 @@ def ingest_csv(filename: str, content: bytes) -> dict[str, Any]:
             (display_name, table_name, json.dumps(columns, ensure_ascii=False), len(rows), datetime.now().isoformat()),
         )
         conn.commit()
+        _invalidate_caches()
         return {
             "display_name": display_name,
             "table_name": table_name,
@@ -182,6 +197,16 @@ def ingest_csv(filename: str, content: bytes) -> dict[str, Any]:
         }
     finally:
         conn.close()
+
+
+def _invalidate_caches() -> None:
+    """数据表结构 / 内容变化后主动清缓存（数据版本指纹之外的双保险）。"""
+    try:
+        from backend.optimization.cache_manager import invalidate_all
+
+        invalidate_all()
+    except Exception:  # noqa: BLE001 - 缓存失效失败不应阻断数据导入
+        pass
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> list[dict[str, Any]]:
@@ -197,9 +222,19 @@ def _table_row_count(conn: sqlite3.Connection, table_name: str) -> int:
 
 
 def list_tables() -> list[dict[str, Any]]:
-    """返回所有可查表：内置业务表 + 上传表。"""
+    """返回所有可查表：内置业务表 + 上传表。
+
+    只列出数据库中真实存在的表 / 视图：BUILTIN_TABLES 是期望清单，
+    旧库迁移或简易测试库可能缺表，列出来反而会让「可查表」失真。
+    """
     conn = get_connection()
     try:
+        existing = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            ).fetchall()
+        }
         result: list[dict[str, Any]] = [
             {
                 "display_name": f"{label}（内置）",
@@ -209,6 +244,7 @@ def list_tables() -> list[dict[str, Any]]:
                 "row_count": _table_row_count(conn, name),
             }
             for name, label in BUILTIN_TABLES
+            if name in existing
         ]
         try:
             rows = conn.execute(
@@ -260,6 +296,7 @@ def drop_table(display_name: str) -> bool:
         conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
         conn.execute(f'DELETE FROM "{_META_TABLE}" WHERE display_name = ?', (display_name,))
         conn.commit()
+        _invalidate_caches()
         return True
     finally:
         conn.close()

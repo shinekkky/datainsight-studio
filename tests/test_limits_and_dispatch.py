@@ -40,8 +40,10 @@ def test_run_query_timeout_interrupts_long_query() -> None:
 # ---- 统一返回格式 ----
 
 UNIFIED_KEYS = {
-    "question", "mode", "answer", "intent", "sql", "params",
+    "question", "mode", "answer", "status", "missing", "suggestions",
+    "intent", "sql", "params",
     "rows", "truncated", "steps", "model", "usage", "error",
+    "reliability", "trace", "claims", "optimization",
 }
 
 
@@ -49,6 +51,7 @@ def test_v1_response_has_unified_keys() -> None:
     result = SqlAgent().answer("最近天津哪个品类的 GMV 最高？")
     assert set(result.keys()) == UNIFIED_KEYS
     assert result["mode"] == "v1"
+    assert result["status"] == "ok"
     assert result["error"] is None
 
 
@@ -56,7 +59,18 @@ def test_v1_unsupported_question_has_unified_keys() -> None:
     result = SqlAgent().answer("明天天气怎么样？")
     assert set(result.keys()) == UNIFIED_KEYS
     assert result["intent"] is None
+    assert result["status"] == "unsupported"
     assert result["rows"] == []
+
+    clarify = SqlAgent().answer("GMV 怎么样？")
+    assert clarify["status"] == "needs_clarification"
+    assert "时间范围" in clarify["missing"]
+    assert clarify["suggestions"]
+
+    # 信息齐全但规则模式没有对应能力：应诚实返回 unsupported，而不是继续要求补充
+    unsupported = SqlAgent().answer("最近 7 天各城市订单转化率排名")
+    assert unsupported["status"] == "unsupported"
+    assert "转化率" in unsupported["answer"]
 
 
 # ---- skill 注册表真派发 ----

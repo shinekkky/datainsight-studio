@@ -73,13 +73,20 @@ def test_shop_segmentation_pareto() -> None:
 
 # ---- A/B 实验分析 ----
 
-def test_experiment_detects_treatment_lift() -> None:
+def test_experiment_uses_full_assignment_sample() -> None:
     r = BusinessOpsAgent().analyze_experiment()
     assert r["type"] == "ab_experiment"
-    # treatment 组客单价 ×1.08，人均 GMV 应显著高于 control
+    # 必须基于完整随机分流样本，未下单用户留在分母中。
+    assert r["assignment_source"] == "experiment_assignments"
+    assert r["sample"]["total_users"] == 600
+    assert r["sample"]["no_order_users"] > 0
+    assert r["control"]["user_count"] + r["treatment"]["user_count"] == 600
     assert r["treatment"]["avg_gmv"] > r["control"]["avg_gmv"]
     assert r["lift"]["relative"] > 0
-    assert r["statistical_test"]["z"] > 0
-    assert r["statistical_test"]["significant"] is True
-    assert "显著" in r["answer"]
+    assert 0 <= r["statistical_test"]["p_value"] <= 1
+    assert r["srm"]["pass"] is True
+    # 显著性必须由 p 值决定，不能预设「应显著」。
+    if not r["statistical_test"]["significant"]:
+        assert r["decision"]["status"] == "hold"
+    assert "决策建议" in r["answer"]
 

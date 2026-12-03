@@ -5,23 +5,20 @@ from datetime import datetime
 from typing import Any
 
 from backend.database.connection import get_connection
+from backend.optimization.model_pricing import load_pricing
 
 """评测工作台：把每次评测运行落库，支持版本对比与成本统计。
 
 一次 run 存进 eval_runs（总览）+ eval_results（逐 case 明细），
 前端工作台可：跑 v1 评测（免 key）、看历史、按 mode/model 对比
 正确率 / 延迟 / token 消耗 / 估算成本。
+
+价格不再写死在代码里：统一从 config/model_pricing.json 读取，并返回
+price_source / cost_known，避免把「未知价格」展示成 $0。
 """
 
 _RUN_TABLE = "eval_runs"
 _RESULT_TABLE = "eval_results"
-
-# 估算成本单价（美元 / 1M tokens）。示例定价，可按实际模型/中转调整。
-PRICING_USD_PER_1M: dict[str, float] = {
-    "input": 3.0,
-    "output": 15.0,
-    "cache_read": 0.3,
-}
 
 
 def _ensure_tables(conn) -> None:
@@ -105,15 +102,23 @@ def record_run(run: dict[str, Any]) -> int:
         conn.close()
 
 
-def _cost_usd(run: dict[str, Any]) -> float:
-    i = (run.get("input_tokens") or 0) / 1_000_000
-    o = (run.get("output_tokens") or 0) / 1_000_000
-    c = (run.get("cache_read_tokens") or 0) / 1_000_000
-    return (
-        i * PRICING_USD_PER_1M["input"]
-        + o * PRICING_USD_PER_1M["output"]
-        + c * PRICING_USD_PER_1M["cache_read"]
+def _estimate(run: dict[str, Any]) -> dict[str, Any]:
+    return load_pricing().estimate(
+        run.get("model"),
+        int(run.get("input_tokens") or 0),
+        int(run.get("output_tokens") or 0),
+        int(run.get("cache_read_tokens") or 0),
     )
+
+
+def _apply_cost(item: dict[str, Any]) -> dict[str, Any]:
+    estimate = _estimate(item)
+    known = estimate.get("cost") is not None
+    item["est_cost_usd"] = round(float(estimate["cost"]), 4) if known else 0.0
+    item["cost_known"] = known
+    item["price_source"] = estimate.get("price_source")
+    item["price_demo"] = bool(estimate.get("demo"))
+    return item
 
 
 def list_runs(limit: int = 50) -> list[dict[str, Any]]:
@@ -126,8 +131,7 @@ def list_runs(limit: int = 50) -> list[dict[str, Any]]:
         for r in rows:
             item = dict(r)
             item["accuracy"] = item["passed"] / item["num_cases"] if item["num_cases"] else 0.0
-            item["est_cost_usd"] = round(_cost_usd(item), 4)
-            out.append(item)
+            out.append(_apply_cost(item))
         return out
     finally:
         conn.close()
@@ -141,9 +145,8 @@ def get_run(run_id: int) -> dict[str, Any] | None:
         row = conn.execute(f"SELECT * FROM {_RUN_TABLE} WHERE id = ?", (run_id,)).fetchone()
         if not row:
             return None
-        item = dict(row)
+        item = _apply_cost(dict(row))
         item["accuracy"] = item["passed"] / item["num_cases"] if item["num_cases"] else 0.0
-        item["est_cost_usd"] = round(_cost_usd(item), 4)
         cases = conn.execute(
             f"SELECT case_id, passed, failures_json, latency_ms FROM {_RESULT_TABLE} WHERE run_id = ? ORDER BY id",
             (run_id,),

@@ -13,6 +13,33 @@ from backend.database.connection import get_connection
 """
 
 _TABLE = "analysis_history"
+# 单条历史的结果 JSON 上限：超过后只保留摘要，避免把整页数据反复写库。
+_MAX_RESULT_CHARS = 100_000
+_RESULT_PREVIEW_CHARS = 2_000
+
+
+def _encode_result(result: Any) -> str | None:
+    """区分「没有结果」（None）与「结果为空」（{} / []），并限制体积。"""
+    if result is None:
+        return None
+    text = json.dumps(result, ensure_ascii=False)
+    if len(text) <= _MAX_RESULT_CHARS:
+        return text
+    summary: dict[str, Any] = {
+        "truncated": True,
+        "original_chars": len(text),
+        "preview": text[:_RESULT_PREVIEW_CHARS],
+    }
+    if isinstance(result, dict):
+        summary["keys"] = list(result.keys())
+        for key in ("task_id", "status", "row_count", "report_id", "title", "answer"):
+            if key in result:
+                summary[key] = result[key]
+    return json.dumps(summary, ensure_ascii=False)
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
 def _ensure_table(conn) -> None:
@@ -20,6 +47,7 @@ def _ensure_table(conn) -> None:
         f"""
         CREATE TABLE IF NOT EXISTS {_TABLE} (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id       TEXT,
             kind          TEXT NOT NULL,
             mode          TEXT,
             question      TEXT,
@@ -34,6 +62,10 @@ def _ensure_table(conn) -> None:
         )
         """
     )
+    # 兼容已存在的开发库：老表没有 task_id 时补列，不丢历史数据。
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({_TABLE})")}
+    if "task_id" not in columns:
+        conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN task_id TEXT")
 
 
 def record_history(entry: dict[str, Any]) -> int:
@@ -44,22 +76,23 @@ def record_history(entry: dict[str, Any]) -> int:
         cur = conn.execute(
             f"""
             INSERT INTO {_TABLE}
-                (kind, mode, question, metric, sql, answer, result_json,
+                (task_id, kind, mode, question, metric, sql, answer, result_json,
                  latency_ms, input_tokens, output_tokens, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                entry.get("task_id"),
                 entry.get("kind", "analysis"),
                 entry.get("mode"),
                 entry.get("question"),
                 entry.get("metric"),
                 entry.get("sql"),
                 entry.get("answer"),
-                json.dumps(entry.get("result", {}), ensure_ascii=False) if entry.get("result") else None,
+                _encode_result(entry.get("result")),
                 entry.get("latency_ms"),
                 entry.get("input_tokens"),
                 entry.get("output_tokens"),
-                datetime.now().isoformat(timespec="seconds"),
+                _now(),
             ),
         )
         conn.commit()

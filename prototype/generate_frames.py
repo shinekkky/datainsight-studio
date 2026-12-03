@@ -92,7 +92,7 @@ def kpi(x, y, w, label, value, delta, color=GREEN):
 def sidebar(active: str, nav_items: list[str]) -> str:
     s = rect(0, 0, 248, 1024, fill=SURFACE, stroke=LINE, rx=0)
     s += rect(20, 22, 38, 38, fill=INK, stroke=INK, rx=11)
-    s += text(39, 47, "DI", size=14, weight=800, color=SURFACE, anchor="middle")
+    s += text(39, 47, "DS", size=14, weight=800, color=SURFACE, anchor="middle")
     s += text(68, 42, "DataInsight Studio", size=15, weight=800)
     s += text(68, 57, "业务分析工作台", size=10, color=INK3)
     s += text(20, 92, "工作", size=10, weight=700, color=INK3)

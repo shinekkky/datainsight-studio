@@ -92,15 +92,26 @@ def _segment_consistency() -> list[str]:
 
 
 def _experiment_ground_truth() -> list[str]:
-    """演示数据的已知真值：treatment 客单价 ×1.08，人均 GMV 应显著提升。"""
+    """验证 A/B 分析使用完整随机分流样本，而不是「有成交用户」子集。
+
+    演示数据在买家层面埋了 treatment ×1.08 的客单价效应，但把 480 位
+    未下单用户放回分母后，人均 GMV 的整体提升可能不显著。评测检查的是
+    「口径正确 + 统计结论诚实」，不要求每个随机样本都恰好显著。
+    """
     r = BusinessOpsAgent().analyze_experiment()
     failures = []
+    if r.get("assignment_source") != "experiment_assignments":
+        failures.append("未使用完整随机分流样本")
+    sample = r.get("sample") or {}
+    if sample.get("no_order_users", 0) <= 0:
+        failures.append("样本未包含未下单用户，存在选择偏差")
     if r["treatment"]["avg_gmv"] <= r["control"]["avg_gmv"]:
         failures.append("实验组人均 GMV 未高于对照组")
-    if not r["statistical_test"]["significant"]:
-        failures.append(f"应检测到显著差异，实际 p={r['statistical_test']['p_value']}")
     if r["lift"]["relative"] <= 0:
         failures.append("提升幅度应大于 0")
+    p = r["statistical_test"]["p_value"]
+    if not 0 <= p <= 1:
+        failures.append(f"p 值非法：{p}")
     return failures
 
 
@@ -109,10 +120,14 @@ def _experiment_validity() -> list[str]:
     failures = []
     ci = r["confidence_interval"]
     lift = r["lift"]["absolute"]
+    significant = r["statistical_test"]["significant"]
     if not (ci["low"] <= lift <= ci["high"]):
         failures.append("提升幅度不在置信区间内")
-    if not ci["excludes_zero"]:
-        failures.append("置信区间未排除 0")
+    # 置信区间与显著性结论必须一致，而不是无条件要求「排除 0」。
+    if significant and not ci["excludes_zero"]:
+        failures.append("显著结论与置信区间不一致（CI 未排除 0）")
+    if not significant and ci["excludes_zero"]:
+        failures.append("不显著结论与置信区间不一致（CI 排除了 0）")
     if not r["srm"]["pass"]:
         failures.append("SRM 分流检查未通过")
     if len(r["guardrails"]) < 2:
@@ -120,8 +135,10 @@ def _experiment_validity() -> list[str]:
     orders = next((g for g in r["guardrails"] if g["key"] == "orders_per_user"), None)
     if orders is None:
         failures.append("缺少人均订单数护栏")
-    elif abs(orders["relative"]) > 0.05:
-        failures.append(f"人均订单数护栏波动过大：{orders['relative']:.2%}")
+    elif orders["level"] == "critical":
+        failures.append(f"人均订单数护栏显著恶化：{orders['relative']:.2%}")
+    if not significant and r["decision"]["status"] != "hold":
+        failures.append("主指标不显著时决策必须为 hold")
     if r["decision"]["status"] not in {"ship", "canary", "hold", "stop", "blocked"}:
         failures.append(f"未知决策状态：{r['decision']['status']}")
     return failures
@@ -154,6 +171,10 @@ def _report_complete() -> list[str]:
         failures.append("报告缺少数据边界声明")
     if not r["summary"]:
         failures.append("报告摘要为空")
+    if r.get("generation_status") != "complete":
+        failures.append(f"报告生成状态异常：{r.get('generation_status')}")
+    if r.get("evidence_status") not in {"verified", "needs_review"}:
+        failures.append(f"报告证据状态缺失：{r.get('evidence_status')}")
     return failures
 
 
@@ -170,8 +191,10 @@ def _recommendation_evidence() -> list[str]:
         for field in ("priority", "action", "evidence"):
             if not rec.get(field):
                 failures.append(f"第 {i} 条建议缺少 {field}")
-    if not any(x["priority"] == "P0" for x in items):
-        failures.append("没有 P0 建议，优先级分层不完整")
+        if rec.get("priority") not in {"P0", "P1", "P2"}:
+            failures.append(f"第 {i} 条建议优先级非法：{rec.get('priority')}")
+    if len(items) < 3:
+        failures.append("行动建议数量不足 3 条")
     return failures
 
 

@@ -16,6 +16,7 @@
 
   const overview = {
     type: "overview",
+    task_id: "AN-20260915-100000-A001",
     data_range: { start: "2026-09-08", end: "2026-09-14", days: 7, freshness: "2026-09-14" },
     current_period: { start: "2026-09-12", end: "2026-09-14", days: 3 },
     baseline_period: { start: "2026-09-09", end: "2026-09-11", days: 3 },
@@ -46,12 +47,18 @@
     data_quality: {
       source: "合成演示数据",
       row_count: 112,
-      note: "数据为项目演示用合成数据，所有结论仅用于功能与评测展示，不代表真实业务表现。",
+      last_updated: "2026-09-15T06:00:00",
+      status: "delayed",
+      status_label: "延迟",
+      coverage: "2026-09-08 ~ 2026-09-14",
+      refresh_cadence: "T+1（演示数据为静态快照）",
+      note: "数据覆盖 2026-09-08 ~ 2026-09-14，按 T+1 预计刷新时间 2026-09-15 06:00；当前为静态演示数据，不会自动更新。",
     },
   };
 
   const anomaly = {
     type: "anomaly_diagnosis",
+    task_id: "AN-20260915-095500-A002",
     metric: "gmv",
     metric_label: "GMV",
     current_period: { start: "2026-09-12", end: "2026-09-14", days: 3, total: 1227710 },
@@ -85,6 +92,7 @@
 
   const funnel = {
     type: "funnel",
+    task_id: "AN-20260915-095300-A003",
     window: { start: "2026-09-08", end: "2026-09-14", days: 7 },
     stages: [
       { key: "impressions", label: "曝光", value: 2166074, rate_from_prev: 1, rate_from_top: 1, drop_from_prev: 0 },
@@ -104,6 +112,7 @@
 
   const retention = {
     type: "retention",
+    task_id: "AN-20260915-095200-A004",
     window: { start: "2026-09-08", end: "2026-09-14", days: 7 },
     total_users: 120,
     repurchase_rate: 1,
@@ -136,6 +145,7 @@
   };
 
   const users = {
+    task_id: "AN-20260915-095100-A005",
     type: "user_segmentation", method: "gmv_tier", total_users: 120, total_gmv: 200542,
     segments: [
       { tier: "高价值", user_count: 24, gmv: 49169, gmv_share: 0.2452, avg_gmv_per_user: 2049 },
@@ -146,6 +156,7 @@
   };
 
   const shops = {
+    task_id: "AN-20260915-095000-A006",
     type: "shop_segmentation", total_shops: 24, total_gmv: 200542,
     top_shops: [
       { shop_name: "上海酒店1店", city: "上海", category: "酒店", gmv: 22140, gmv_share: 0.1104 },
@@ -160,36 +171,37 @@
 
   const experiment = {
     type: "ab_experiment",
+    task_id: "AN-20260915-094900-A007",
     experiment: {
       id: "exp_checkout_uplift_2026_09",
       name: "结算页改版实验",
       hypothesis: "简化结算路径可降低下单摩擦，从而提升人均 GMV。",
       primary_metric: "人均 GMV",
       guardrail_metrics: ["人均订单数", "客单价"],
-      design: "用户级 50/50 随机分流",
+      design: "用户级 50/50 随机分流（含未下单用户）",
       start: "2026-09-08", end: "2026-09-14",
       owner: "增长实验组", status: "已完成", alpha: 0.05,
     },
     metric: "人均 GMV",
-    sample: { total_users: 120, control_users: 60, treatment_users: 60, total_orders: 1200 },
-    control: { user_count: 60, avg_gmv: 1614.5, std: 271.3, total_gmv: 96870, avg_orders: 10, avg_aov: 161.45 },
-    treatment: { user_count: 60, avg_gmv: 1727.4, std: 254.1, total_gmv: 103644, avg_orders: 10, avg_aov: 172.74 },
-    lift: { absolute: 112.9, relative: 0.0699 },
-    confidence_interval: { level: 0.95, low: 21.6, high: 204.2, low_relative: 0.0134, high_relative: 0.1265, excludes_zero: true },
-    statistical_test: { method: "z-test（Welch t-test 大样本近似）", z: 2.424, p_value: 0.0154, significant: true, alpha: 0.05 },
-    power: { alpha: 0.05, power: 0.8, mde_relative: 0.0808, note: "按当前样本量与方差，80% 把握能检测到约 8.1% 的相对变化。" },
-    srm: { method: "卡方拟合优度检验（df=1）", control: 60, treatment: 60, observed_ratio: 0.5, expected_ratio: 0.5, chi_square: 0, p_value: 1, pass: true, note: "分流比例正常。" },
+    sample: { total_users: 600, control_users: 294, treatment_users: 306, total_orders: 1200, no_order_users: 480, assignment_source: "experiment_assignments" },
+    control: { user_count: 294, avg_gmv: 292.99, std: 695.51, total_gmv: 86138.72, avg_orders: 1.8571, avg_aov: 157.58 },
+    treatment: { user_count: 306, avg_gmv: 363.2, std: 823.32, total_gmv: 111140, avg_orders: 2.1373, avg_aov: 169.69 },
+    lift: { absolute: 70.21, relative: 0.2396 },
+    confidence_interval: { level: 0.95, low: -51.57, high: 191.996, low_relative: -0.176, high_relative: 0.6553, excludes_zero: false },
+    statistical_test: { method: "z-test（Welch t-test 大样本近似）", z: 1.13, p_value: 0.2585, significant: false, alpha: 0.05 },
+    power: { alpha: 0.05, power: 0.8, mde_relative: 0.5938, note: "按当前样本量与方差，80% 把握能检测到约 59.4% 的相对变化。" },
+    srm: { method: "卡方拟合优度检验（df=1）", control: 294, treatment: 306, observed_ratio: 0.49, expected_ratio: 0.5, chi_square: 0.24, p_value: 0.6242, pass: true, note: "分流比例正常。" },
     guardrails: [
-      { key: "orders_per_user", label: "人均订单数", control: 10, treatment: 10, diff: 0, relative: 0, p_value: 1, status: "通过", pass: true, level: "good" },
-      { key: "aov", label: "客单价", control: 161.47, treatment: 172.76, diff: 11.29, relative: 0.0699, p_value: 0.0154, status: "通过", pass: true, level: "good" },
+      { key: "orders_per_user", label: "人均订单数", control: 1.8571, treatment: 2.1373, diff: 0.2801, relative: 0.1508, p_value: 0.4517, status: "通过", pass: true, level: "good" },
+      { key: "aov", label: "客单价", control: 157.58, treatment: 169.69, diff: 12.11, relative: 0.0769, p_value: 0.0407, status: "通过", pass: true, level: "good" },
     ],
     decision: {
-      status: "ship", label: "建议全量",
-      summary: "主指标显著提升，且护栏指标未出现负向回退。",
-      rationale: ["主指标提升 +7.0%，p < 0.05", "分流比例正常，护栏指标通过"],
-      next_steps: ["灰度放量并监控护栏", "固化实验结论到指标知识库", "纳入下一轮经营复盘"],
+      status: "hold", label: "继续观测",
+      summary: "主指标差异不显著，当前样本不足以支持全量决策。",
+      rationale: ["主指标提升 +24.0%，p ≥ 0.05", "完整随机分流样本含未下单用户"],
+      next_steps: ["延长实验周期或扩大样本", "复核指标口径与异常值", "评估是否值得继续投入"],
     },
-    answer: "实验组（treatment）人均 GMV ¥1,728，对照组 ¥1,615，变化 +7.0%。差异显著（p=0.0154 < 0.05）。决策建议：建议全量。",
+    answer: "按完整随机分流样本（含 480 位未下单用户）计算，实验组人均 GMV ¥363，对照组 ¥293，变化 +24.0%。差异不显著（p=0.2585），暂不能下结论。决策建议：继续观测。",
   };
 
   const metricItems = [
@@ -200,7 +212,7 @@
     ["ctr", "点击率（CTR）", "转化效率", "点击量占曝光量的比例。", "SUM(clicks) / SUM(impressions)", "daily_metrics（派生）", "流量运营组", "certified", "先汇总再相除，不能对每日 CTR 简单平均。"],
     ["order_cvr", "下单转化率", "转化效率", "订单量占点击量的比例。", "SUM(orders) / SUM(clicks)", "daily_metrics（派生）", "交易产品组", "certified", "支付口径，未扣退款。"],
     ["aov", "客单价（AOV）", "用户价值", "GMV 除以订单量。", "SUM(gmv) / SUM(orders)", "daily_metrics（派生）", "经营分析组", "certified", "受品类结构影响大。"],
-    ["arpu", "人均 GMV", "用户价值", "GMV 除以去重用户数，A/B 核心主指标。", "SUM(gmv) / COUNT(DISTINCT user_id)", "user_orders / users", "增长实验组", "certified", "分母是下单用户数。"],
+    ["arpu", "人均 GMV", "用户价值", "GMV 除以实验分流全部用户数，A/B 核心主指标。", "SUM(orders.total_amount) / COUNT(DISTINCT experiment_assignments.user_id)", "experiment_assignments / orders", "增长实验组", "certified", "分母是全部随机分流用户（含未下单）。"],
     ["repurchase_rate", "复购率", "用户价值", "下单次数 ≥ 2 的用户占全部下单用户比例。", "COUNT(order_count >= 2) / COUNT(user_id)", "user_orders", "用户运营组", "watch", "演示数据每位用户固定 10 单，复购率偏高。"],
     ["active_users", "下单用户数", "核心规模", "至少产生一笔成交订单的去重用户数。", "COUNT(DISTINCT user_orders.user_id)", "user_orders", "用户运营组", "certified", "成交活跃口径，不是 App DAU。"],
     ["ab_lift", "实验提升幅度", "实验评估", "实验组主指标相对对照组的变化。", "(mean_treatment - mean_control) / mean_control", "user_orders / users", "增长实验组", "certified", "需同时看显著性、置信区间和护栏。"],
@@ -212,14 +224,35 @@
     ["feedback_csat", "用户满意度（CSAT）", "质量与运营", "用户对回答/分析/报告的 1-5 分评分均值。", "AVG(product_feedback.rating)", "product_feedback", "产品团队", "watch", "主动反馈有选择偏差。"],
     ["report_success_rate", "报告生成成功率", "质量与运营", "成功生成且章节完整的报告占比。", "successful_reports / report_attempts", "product_events + reports", "产品团队", "watch", "成功 = 结构完整且含数据依据。"],
   ];
+  const metricScenarios = {
+    "核心规模": ["经营总览与趋势", "异动贡献度拆解", "多维对比"],
+    "转化效率": ["转化漏斗", "异动诊断", "实验主指标与护栏评估"],
+    "用户价值": ["留存复购", "用户/商家分层", "A/B 实验主指标"],
+    "实验评估": ["A/B 实验有效性判断", "实验复盘报告"],
+    "质量与运营": ["评测与质量看板", "产品迭代评估"],
+  };
+  const metricType = (key, category) => {
+    if (category === "实验评估") return "统计指标";
+    if (category === "质量与运营") return "运营指标";
+    if (key === "ctr" || key === "order_cvr" || key === "repurchase_rate" || key === "shop_pareto") return "比率指标";
+    if (key === "aov" || key === "arpu" || key === "ab_lift") return "派生指标";
+    return "规模指标";
+  };
   const metrics = metricItems.map(([key, name, category, definition, formula, source, owner, status, caveats]) => ({
     key, name, category, definition, formula, source, owner, status, caveats,
     aliases: [], grain: "日期 × 城市 × 品类", unit: key === "gmv" ? "元" : "",
     dimensions: ["date", "city", "category"], freshness: "T+1",
+    metric_type: metricType(key, category),
+    period: category === "实验评估" ? "实验周期（结束后 T+1）" : "日（演示数据窗口 7 天）",
+    version: "V1.0",
+    updated_at: "2026-11-24",
+    scenarios: metricScenarios[category] || [],
+    change_history: [{ version: "V1.0", date: "2026-11-24", change: "纳入指标中心：统一名称、公式、数据源与口径注意事项，并接入问答 RAG、报告与评测。", owner }],
   }));
 
   const reportDetail = {
     id: 1,
+    task_id: "AN-20261124-110900",
     title: "经营周报（2026-09-08 ~ 2026-09-14）",
     report_type: "weekly",
     report_type_label: "经营周报",
@@ -244,7 +277,18 @@
       { id: "caveats", title: "数据说明与边界", kind: "text", body: "本报告基于本地生活平台的合成演示数据生成，用于展示产品功能与评测方法；所有数值、提升幅度和结论均不代表真实企业业务表现。SQL 执行层只允许只读 SELECT，分析结论由规则化计算产生，可追溯到具体指标与查询。" },
     ],
     markdown: "# 经营周报（2026-09-08 ~ 2026-09-14）\n\n> 演示报告。真实报告由后端规则化分析生成，可在启动后端后导出完整 Markdown。\n",
-    meta: { generated_at: new Date().toISOString(), data_source: "合成演示数据", engine: "规则化分析（BusinessOpsAgent）", disclaimer: "本报告为项目演示与评测材料，不代表真实企业业务提升。" },
+    meta: {
+      report_no: "RPT-20261124-110900",
+      task_id: "AN-20261124-110900",
+      generated_at: new Date().toISOString(),
+      period: { start: "2026-09-08", end: "2026-09-14", days: 7 },
+      data_updated_at: "2026-09-15T06:00:00",
+      data_status: "delayed",
+      metric_version: "V1.0",
+      data_source: "合成演示数据（daily_metrics / user_orders / users / shops）",
+      engine: "规则化分析（BusinessOpsAgent）",
+      disclaimer: "本报告为项目演示与评测材料，不代表真实业务提升。",
+    },
     status: "complete",
     created_at: new Date().toISOString(),
   };
@@ -289,11 +333,11 @@
   };
 
   const history = [
-    { id: 5, kind: "report", mode: "report", question: null, metric: "gmv", answer: "经营周报（2026-09-08 ~ 2026-09-14）", created_at: "2026-09-15T10:00:00" },
-    { id: 4, kind: "sql_query", mode: "v1", question: "最近天津哪个品类的 GMV 最高？", answer: "天津 GMV 最高的品类是「酒店」…", created_at: "2026-09-15T09:58:00" },
-    { id: 3, kind: "anomaly", mode: "business", question: null, metric: "gmv", answer: "最近周期 GMV 上升 ¥40,650（↑3.4%）…", created_at: "2026-09-15T09:55:00" },
-    { id: 2, kind: "ab_experiment", mode: "business", question: null, metric: null, answer: "实验组人均 GMV ¥1,728，对照组 ¥1,615…", created_at: "2026-09-15T09:50:00" },
-    { id: 1, kind: "segmentation", mode: "business", question: null, metric: "users", answer: "共 120 个用户，高价值用户贡献 24.5% GMV。", created_at: "2026-09-15T09:45:00" },
+    { id: 5, task_id: "AN-20261124-110900", kind: "report", mode: "report", question: null, metric: "gmv", answer: "经营周报（2026-09-08 ~ 2026-09-14）", created_at: "2026-09-15T10:00:00" },
+    { id: 4, task_id: "AN-20260915-095800-A009", kind: "sql_query", mode: "v1", question: "最近天津哪个品类的 GMV 最高？", answer: "天津 GMV 最高的品类是「酒店」…", created_at: "2026-09-15T09:58:00" },
+    { id: 3, task_id: "AN-20260915-095500-A002", kind: "anomaly", mode: "business", question: null, metric: "gmv", answer: "最近周期 GMV 上升 ¥40,650（↑3.4%）…", created_at: "2026-09-15T09:55:00" },
+    { id: 2, task_id: "AN-20260915-094900-A007", kind: "ab_experiment", mode: "business", question: null, metric: null, answer: "实验组人均 GMV ¥1,728，对照组 ¥1,615…", created_at: "2026-09-15T09:50:00" },
+    { id: 1, task_id: "AN-20260915-095100-A005", kind: "segmentation", mode: "business", question: null, metric: "users", answer: "共 120 个用户，高价值用户贡献 24.5% GMV。", created_at: "2026-09-15T09:45:00" },
   ];
 
   const tables = [
@@ -303,14 +347,179 @@
     { table_name: "user_orders", display_name: "用户订单明细", source: "builtin", row_count: 1200, columns: [{ name: "order_id", type: "INTEGER" }, { name: "user_id", type: "TEXT" }, { name: "shop_id", type: "TEXT" }, { name: "city", type: "TEXT" }, { name: "category", type: "TEXT" }, { name: "order_date", type: "TEXT" }, { name: "gmv", type: "REAL" }] },
   ];
 
+  const tasks = [
+    { task_id: "AN-20261124-110900", kind: "report", module: "report", mode: "report", status: "success", history_id: 5, report_id: 1, created_at: "2026-09-15T10:00:00", duration_ms: 1820.4, result: { report_id: 1, title: reportDetail.title } },
+    { task_id: "AN-20260915-095800-A009", kind: "sql_query", module: "ask", mode: "v1", status: "success", history_id: 4, report_id: null, created_at: "2026-09-15T09:58:00", duration_ms: 12.6 },
+    { task_id: "AN-20260915-095500-A002", kind: "anomaly", module: "analysis", mode: "business", status: "success", history_id: 3, report_id: null, created_at: "2026-09-15T09:55:00", duration_ms: 8.1 },
+    { task_id: "AN-20260915-094900-A007", kind: "ab_experiment", module: "analysis", mode: "business", status: "success", history_id: 2, report_id: null, created_at: "2026-09-15T09:50:00", duration_ms: 6.4 },
+    { task_id: "AN-20260915-095100-A005", kind: "segmentation", module: "analysis", mode: "business", status: "success", history_id: 1, report_id: null, created_at: "2026-09-15T09:45:00", duration_ms: 5.2 },
+  ];
+
+  // ---- 执行 Trace（与后端 /api/traces 结构一致） ----
+  const traceDetails = [
+    {
+      trace_id: "trace_20260915_095812_A1B2",
+      task_id: tasks[1].task_id,
+      user_query: "哪个城市的 GMV 最高？",
+      status: "success",
+      model: "demo-model",
+      started_at: "2026-09-15T09:58:12.100",
+      finished_at: "2026-09-15T09:58:14.380",
+      total_duration_ms: 2140.0,
+      total_tokens: 1560,
+      total_cost: null,
+      evidence_total: 1,
+      evidence_verified: 1,
+      final_report: "上海 GMV 最高，为 ¥355,200。",
+      error_message: null,
+      created_at: "2026-09-15T09:58:14",
+      meta: {
+        kind: "sql_query",
+        module: "ask",
+        claims: [
+          {
+            claim_id: "CL-001",
+            claim: "上海 GMV 最高，为 355200。",
+            evidence_ids: ["EV-001"],
+            verified: true,
+            reasons: [],
+          },
+        ],
+      },
+      steps: [
+        { step_id: 1, step_index: 0, step_name: "intent", status: "success", input_summary: "哪个城市的 GMV 最高？", output_summary: "命中指标口径：gmv", duration_ms: 3.1, retry_count: 0, error_message: null },
+        { step_id: 2, step_index: 1, step_name: "schema_retrieval", status: "success", input_summary: "哪个城市的 GMV 最高？", output_summary: "检索上下文 812 字符", duration_ms: 1.8, retry_count: 0, error_message: null },
+        { step_id: 3, step_index: 2, step_name: "llm_call", status: "success", input_summary: "第 1 轮", output_summary: "stop_reason=tool_use，tokens in/out=780/120", duration_ms: 902.0, retry_count: 0, error_message: null },
+        { step_id: 4, step_index: 3, step_name: "sql_generation", status: "success", input_summary: "LLM tool_use", output_summary: "SELECT city, SUM(gmv) AS gmv FROM daily_metrics GROUP BY city ORDER BY gmv DESC", duration_ms: 0.2, retry_count: 0, error_message: null },
+        { step_id: 5, step_index: 4, step_name: "sql_validation", status: "success", input_summary: "SELECT city, SUM(gmv) ...", output_summary: "通过；1 条范围建议", duration_ms: 1.4, retry_count: 0, error_message: null },
+        { step_id: 6, step_index: 5, step_name: "sql_execution", status: "success", input_summary: "SELECT city, SUM(gmv) ...", output_summary: "4 行，8.6ms，truncated=False", duration_ms: 8.6, retry_count: 0, error_message: null },
+        { step_id: 7, step_index: 6, step_name: "result_validation", status: "success", input_summary: "4 行结果", output_summary: "passed=True，errors=0，warnings=0", duration_ms: 0.4, retry_count: 0, error_message: null },
+        { step_id: 8, step_index: 7, step_name: "llm_call", status: "success", input_summary: "第 2 轮", output_summary: "stop_reason=end_turn，tokens in/out=560/100", duration_ms: 1180.0, retry_count: 0, error_message: null },
+        { step_id: 9, step_index: 8, step_name: "conclusion", status: "success", input_summary: "第 2 轮模型输出", output_summary: "上海 GMV 最高，为 ¥355,200。", duration_ms: 0.3, retry_count: 0, error_message: null },
+        { step_id: 10, step_index: 9, step_name: "evidence_validation", status: "success", input_summary: "1 条查询证据", output_summary: "conclusion 1 条，verified 1 条，unverified 0 条", duration_ms: 2.2, retry_count: 0, error_message: null },
+      ],
+      evidence: [
+        {
+          evidence_id: "EV-001",
+          trace_id: "trace_20260915_095812_A1B2",
+          step_id: 6,
+          evidence_type: "sql_result",
+          source_query: "SELECT city, SUM(gmv) AS gmv FROM daily_metrics GROUP BY city ORDER BY gmv DESC",
+          result_summary: "返回 4 行",
+          observed_value: null,
+          baseline_value: null,
+          verification_status: "verified",
+          created_at: "2026-09-15T09:58:14",
+        },
+      ],
+    },
+    {
+      trace_id: "trace_20260915_095500_A002",
+      task_id: tasks[2].task_id,
+      user_query: "最近 3 天 GMV 为什么变化？",
+      status: "success",
+      model: null,
+      started_at: "2026-09-15T09:55:00.200",
+      finished_at: "2026-09-15T09:55:00.213",
+      total_duration_ms: 13.0,
+      total_tokens: null,
+      total_cost: null,
+      evidence_total: 0,
+      evidence_verified: null,
+      final_report: "GMV 当前周期合计 ¥1,227,710，变化 +¥40,650。",
+      error_message: null,
+      created_at: "2026-09-15T09:55:00",
+      meta: { kind: "anomaly", module: "analysis", claims: [] },
+      steps: [
+        { step_id: 11, step_index: 0, step_name: "analysis_execution", status: "success", input_summary: "kind=anomaly, metric=gmv", output_summary: "GMV 当前周期合计 ¥1,227,710，变化 +¥40,650。", duration_ms: 12.4, retry_count: 0, error_message: null },
+        { step_id: 12, step_index: 1, step_name: "result_validation", status: "success", input_summary: "kind=anomaly", output_summary: "passed=True，errors=0，warnings=0", duration_ms: 0.6, retry_count: 0, error_message: null },
+      ],
+      evidence: [],
+    },
+    {
+      trace_id: "trace_20260915_094920_F009",
+      task_id: "AN-20260915-094920-F009",
+      user_query: "按地区看漏斗",
+      status: "failed",
+      model: null,
+      started_at: "2026-09-15T09:49:20.100",
+      finished_at: "2026-09-15T09:49:20.104",
+      total_duration_ms: 4.1,
+      total_tokens: null,
+      total_cost: null,
+      evidence_total: 0,
+      evidence_verified: null,
+      final_report: null,
+      error_message: "dimension 只能是 city / category / 空",
+      created_at: "2026-09-15T09:49:20",
+      meta: { kind: "funnel", module: "analysis", claims: [] },
+      steps: [
+        { step_id: 13, step_index: 0, step_name: "analysis_execution", status: "failed", input_summary: "kind=funnel, dimension=region", output_summary: "", duration_ms: 4.1, retry_count: 0, error_message: "dimension 只能是 city / category / 空" },
+      ],
+      evidence: [],
+    },
+  ];
+  const traces = traceDetails.map((t) => ({
+    trace_id: t.trace_id,
+    task_id: t.task_id,
+    user_query: t.user_query,
+    status: t.status,
+    model: t.model,
+    started_at: t.started_at,
+    finished_at: t.finished_at,
+    total_duration_ms: t.total_duration_ms,
+    total_tokens: t.total_tokens,
+    total_cost: t.total_cost,
+    evidence_total: t.evidence_total,
+    evidence_verified: t.evidence_verified,
+    final_report: t.final_report,
+    error_message: t.error_message,
+    created_at: t.created_at,
+  }));
+  const traceSummary = {
+    window_days: 7,
+    total: traces.length,
+    success: 2,
+    failed: 1,
+    success_rate: 0.6667,
+    avg_duration_ms: 719.0,
+    total_tokens: 1560,
+    avg_tokens: 1560,
+    failed_nodes: [{ step_name: "analysis_execution", n: 1 }],
+  };
+
+  const benchmark = {
+    name: "DataInsight Studio Benchmark 60",
+    num_cases: 60,
+    categories: [
+      { name: "基础指标查询", count: 10 },
+      { name: "多表关联分析", count: 10 },
+      { name: "时间趋势分析", count: 10 },
+      { name: "异常归因", count: 10 },
+      { name: "用户行为分析", count: 10 },
+      { name: "复杂业务问题", count: 10 },
+    ],
+  };
+
   window.MOCK = {
     overview, anomaly, funnel, retention, users, shops, experiment, metrics, report: reportDetail,
-    evalRuns, productMetrics, history, tables,
+    evalRuns, productMetrics, history, tasks, tables,
     feedback: productMetrics.recent_feedback,
+    traces, traceSummary, benchmark,
   };
 
   // 路径 → mock 的简单映射，供 apiOrMock 使用
   window.mockFor = function (path) {
+    if (path.startsWith("/api/traces/")) {
+      const id = path.split("/api/traces/")[1].split("?")[0];
+      return traceDetails.find((t) => t.trace_id === id) || traceDetails[0];
+    }
+    if (path.startsWith("/api/traces")) return { traces, summary: traceSummary };
+    if (path.startsWith("/api/tasks/")) {
+      const id = path.split("/api/tasks/")[1];
+      return tasks.find((t) => t.task_id === id) || tasks[0];
+    }
+    if (path.startsWith("/api/tasks")) return { tasks };
     if (path.startsWith("/api/business/overview")) return overview;
     if (path.startsWith("/api/business/anomaly")) return anomaly;
     if (path.startsWith("/api/business/funnel")) return funnel;
@@ -318,7 +527,7 @@
     if (path.startsWith("/api/business/dimension")) {
       const byCategory = path.includes("dimension=category");
       return {
-        type: "dimension_analysis", metric: "gmv", metric_label: "GMV",
+        task_id: "AN-20260915-095400-A008", type: "dimension_analysis", metric: "gmv", metric_label: "GMV",
         dimension: byCategory ? "category" : "city",
         current_period: anomaly.current_period, baseline_period: anomaly.baseline_period,
         total_current: 1227710, total_change: 40650,
@@ -351,8 +560,26 @@
       return { table: name, columns: t ? t.columns : [] };
     }
     if (path.startsWith("/api/sql-agent/query")) {
+      const q = decodeURIComponent((path.split("question=")[1] || "").replace(/\+/g, " "));
+      if (!q || /GMV\s*怎么样|订单.*怎么样/.test(q)) {
+        return {
+          question: q, mode: "v1", status: "needs_clarification",
+          missing: ["时间范围", "城市/品类", "分析维度"],
+          suggestions: ["最近 7 天各城市 GMV 排名？", "最近天津哪个品类的 GMV 最高？", "各城市订单量与转化率对比"],
+          rows: [], answer: "这个问题还缺一些信息：时间范围、城市/品类、分析维度。补全后我才能生成可靠的查询，而不是猜一个范围。",
+          error: null,
+        };
+      }
+      if (/去年|2025|2024/.test(q)) {
+        return {
+          question: q, mode: "v1", status: "insufficient_data", missing: [],
+          suggestions: ["放宽时间范围", "换一个城市或品类"],
+          rows: [], answer: "当前演示数据只覆盖 2026-09-08 ~ 2026-09-14，无法支持去年的分析。",
+          error: null,
+        };
+      }
       return {
-        question: "最近天津哪个品类的 GMV 最高？", mode: "v1", intent: "top_category_by_gmv",
+        question: q || "最近天津哪个品类的 GMV 最高？", mode: "v1", status: "ok", missing: [], suggestions: [], intent: "top_category_by_gmv",
         sql: "SELECT category, SUM(gmv) AS total_gmv\nFROM daily_metrics\nWHERE city = ?\nGROUP BY category\nORDER BY total_gmv DESC",
         params: ["天津"], rows: [{ category: "酒店", total_gmv: 118420 }, { category: "餐饮", total_gmv: 64320 }, { category: "美业", total_gmv: 50210 }, { category: "娱乐", total_gmv: 28740 }],
         truncated: false, steps: [], answer: "在最近这段时间，天津 GMV 最高的品类是「酒店」，合计 GMV 为 ¥118,420.00。",

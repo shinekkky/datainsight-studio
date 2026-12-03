@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from backend.agents.business_ops import BusinessOpsAgent
-from backend.analysis import metrics_catalog, reports, telemetry
+from backend.analysis import metrics_catalog, reports, tasks, telemetry
 from backend.api.main import app
 from backend.database.connection import init_db
 from evaluation.product_cases import run_product_suite
@@ -22,6 +22,8 @@ def test_metrics_catalog_complete_and_searchable() -> None:
     for key in ("gmv", "ctr", "arpu", "ab_p_value", "task_completion_rate"):
         assert key in by_key
         for field in ("definition", "formula", "source", "owner", "caveats"):
+            assert by_key[key][field]
+        for field in ("metric_type", "period", "version", "updated_at", "scenarios", "change_history"):
             assert by_key[key][field]
 
     assert any(m["key"] == "gmv" for m in metrics_catalog.list_metrics("成交总额"))
@@ -47,6 +49,9 @@ def test_overview_has_kpis_and_trend() -> None:
         assert k["trend"]
         assert k["format"] in ("currency", "number", "percent")
     assert o["data_quality"]["source"] == "合成演示数据"
+    assert o["data_quality"]["last_updated"]
+    assert o["data_quality"]["status"] in ("normal", "delayed", "error")
+    assert o["data_quality"]["coverage"]
 
 
 def test_funnel_monotonic_and_dimensions() -> None:
@@ -78,12 +83,13 @@ def test_dimension_analysis_share_sums_to_one() -> None:
 
 def test_experiment_has_guardrails_ci_srm_and_decision() -> None:
     r = BusinessOpsAgent().analyze_experiment()
-    assert r["statistical_test"]["significant"] is True
-    assert r["confidence_interval"]["excludes_zero"] is True
+    # 显著性由数据决定；完整分流样本下结论可能是 hold。
+    assert isinstance(r["statistical_test"]["significant"], bool)
+    assert r["confidence_interval"]["excludes_zero"] is r["statistical_test"]["significant"]
     assert r["srm"]["pass"] is True
     assert len(r["guardrails"]) == 2
     orders = next(g for g in r["guardrails"] if g["key"] == "orders_per_user")
-    assert abs(orders["relative"]) < 1e-9
+    assert orders["level"] in {"good", "warning", "critical"}
     assert r["decision"]["status"] in {"ship", "canary", "hold", "stop", "blocked"}
     assert "决策建议" in r["answer"]
 
@@ -167,6 +173,51 @@ def test_product_suite_passes_all_checks() -> None:
     assert suite["passed"] == 10, [c for c in suite["cases"] if not c["passed"]]
 
 
+def test_unified_task_links_analysis_history_and_report() -> None:
+    """统一任务号必须是真的实体：分析 / 报告 / 历史共用同一个 task_id。"""
+    with TestClient(app) as client:
+        anomaly = client.get("/api/business/anomaly?metric=gmv").json()
+        task_id = anomaly["task_id"]
+        assert task_id.startswith("AN-")
+
+        task = client.get(f"/api/tasks/{task_id}").json()
+        assert task["kind"] == "anomaly"
+        assert task["status"] == "success"
+        assert task["history_id"]
+        assert task["history"]["task_id"] == task_id
+
+        report = client.post("/api/reports/generate?type=weekly&metric=gmv").json()
+        report_id = report["id"]
+        report_task_id = report["task_id"]
+        assert report_task_id.startswith("AN-")
+        assert report_task_id != task_id
+
+        report_task = client.get(f"/api/tasks/{report_task_id}").json()
+        assert report_task["kind"] == "report"
+        assert report_task["report_id"] == report_id
+        assert report_task["report"]["id"] == report_id
+        assert report_task["history_id"]
+        assert report_task["history"]["result"]["report_id"] == report_id
+
+        by_kind = client.get("/api/tasks?kind=report").json()["tasks"]
+        assert any(t["task_id"] == report_task_id for t in by_kind)
+
+        hist = client.get("/api/analysis/history?limit=100").json()["history"]
+        assert any(h["task_id"] == report_task_id for h in hist)
+
+
+def test_task_lifecycle_and_status() -> None:
+    task_id = tasks.start_task("funnel", "analysis", mode="business", metric="gmv")
+    assert task_id.startswith("AN-")
+    running = tasks.get_task(task_id)
+    assert running["status"] == "running"
+    tasks.finish_task(task_id, "failed", error="test failure", duration_ms=12.3)
+    done = tasks.get_task(task_id)
+    assert done["status"] == "failed"
+    assert done["error"] == "test failure"
+    assert done["duration_ms"] == 12.3
+
+
 # ---- API 契约 ----
 
 def test_new_api_endpoints() -> None:
@@ -180,10 +231,20 @@ def test_new_api_endpoints() -> None:
         assert metrics["metrics"]
         assert client.get("/api/metrics/gmv").status_code == 200
         assert client.get("/api/metrics/not-exist").status_code == 404
+        consistency = client.get("/api/metrics/governance/consistency").json()
+        assert consistency["passed"] is True
+        assert consistency["count"] == 0
 
         report = client.post("/api/reports/generate?type=weekly&metric=gmv")
         assert report.status_code == 200
-        rid = report.json()["id"]
+        body = report.json()
+        assert body["meta"]["report_no"].startswith("RPT-")
+        assert body["meta"]["task_id"].startswith("AN-")
+        assert body["meta"]["data_updated_at"]
+        assert body["meta"]["metric_version"] == "V1.0"
+        assert "报告编号" in body["markdown"]
+        assert "数据更新时间" in body["markdown"]
+        rid = body["id"]
         assert client.get(f"/api/reports/{rid}").status_code == 200
         assert client.get(f"/api/reports/{rid}/markdown").status_code == 200
         assert client.delete(f"/api/reports/{rid}").status_code == 200

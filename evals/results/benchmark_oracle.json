@@ -1,0 +1,962 @@
+{
+  "mode": "benchmark_oracle",
+  "label": "Benchmark 60 · 可靠性层（期望 SQL）",
+  "model": null,
+  "num_cases": 60,
+  "passed": 60,
+  "accuracy": 1.0,
+  "dimensions": {
+    "requirement_understanding": 0.0,
+    "sql_correctness": 1.0,
+    "factual_accuracy": 1.0,
+    "completeness": 1.0,
+    "traceability": 1.0
+  },
+  "hallucination_rate": null,
+  "claim_count": 0,
+  "unverified_claims": 0,
+  "total_latency_ms": 116.4,
+  "avg_latency_ms": 1.9,
+  "categories": [
+    {
+      "category": "基础指标查询",
+      "total": 10,
+      "passed": 10,
+      "accuracy": 1.0
+    },
+    {
+      "category": "多表关联分析",
+      "total": 10,
+      "passed": 10,
+      "accuracy": 1.0
+    },
+    {
+      "category": "时间趋势分析",
+      "total": 10,
+      "passed": 10,
+      "accuracy": 1.0
+    },
+    {
+      "category": "异常归因",
+      "total": 10,
+      "passed": 10,
+      "accuracy": 1.0
+    },
+    {
+      "category": "用户行为分析",
+      "total": 10,
+      "passed": 10,
+      "accuracy": 1.0
+    },
+    {
+      "category": "复杂业务问题",
+      "total": 10,
+      "passed": 10,
+      "accuracy": 1.0
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "basic-01",
+      "category": "基础指标查询",
+      "question": "最近 7 天 GMV 合计是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-02",
+      "category": "基础指标查询",
+      "question": "哪个城市的 GMV 最高？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-03",
+      "category": "基础指标查询",
+      "question": "哪个品类的 GMV 最高？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-04",
+      "category": "基础指标查询",
+      "question": "最近 7 天总订单量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-05",
+      "category": "基础指标查询",
+      "question": "最近 7 天总点击量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-06",
+      "category": "基础指标查询",
+      "question": "最近 7 天总曝光量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-07",
+      "category": "基础指标查询",
+      "question": "最近 7 天整体客单价是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-08",
+      "category": "基础指标查询",
+      "question": "最近 7 天整体点击率是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-09",
+      "category": "基础指标查询",
+      "question": "最近 7 天下单转化率是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "basic-10",
+      "category": "基础指标查询",
+      "question": "天津最近 7 天 GMV 是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-01",
+      "category": "多表关联分析",
+      "question": "按支付成功订单看，GMV 最高的商家是谁？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-02",
+      "category": "多表关联分析",
+      "question": "每个城市有多少用户？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 4
+    },
+    {
+      "case_id": "join-03",
+      "category": "多表关联分析",
+      "question": "最近 7 天人均 GMV 是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-04",
+      "category": "多表关联分析",
+      "question": "有多少用户下过至少两单？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-05",
+      "category": "多表关联分析",
+      "question": "支付流水里支付成功率是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-06",
+      "category": "多表关联分析",
+      "question": "订单明细里哪个品类的商品件数最多？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-07",
+      "category": "多表关联分析",
+      "question": "每个城市有多少商家？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 4
+    },
+    {
+      "case_id": "join-08",
+      "category": "多表关联分析",
+      "question": "用户按渠道如何分布？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 5
+    },
+    {
+      "case_id": "join-09",
+      "category": "多表关联分析",
+      "question": "有多少订单发生了退款？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "join-10",
+      "category": "多表关联分析",
+      "question": "实验分组各有多少用户？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 2
+    },
+    {
+      "case_id": "trend-01",
+      "category": "时间趋势分析",
+      "question": "最近 7 天每天 GMV 是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "trend-02",
+      "category": "时间趋势分析",
+      "question": "最近 7 天每天订单量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "trend-03",
+      "category": "时间趋势分析",
+      "question": "最近 7 天每天点击率是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "trend-04",
+      "category": "时间趋势分析",
+      "question": "最近 3 天相比前 3 天 GMV 变化了多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "trend-05",
+      "category": "时间趋势分析",
+      "question": "哪一天的 GMV 最高？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "trend-06",
+      "category": "时间趋势分析",
+      "question": "哪一天的 GMV 最低？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "trend-07",
+      "category": "时间趋势分析",
+      "question": "每天客单价如何变化？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "trend-08",
+      "category": "时间趋势分析",
+      "question": "GMV 的累计走势是怎样的？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "trend-09",
+      "category": "时间趋势分析",
+      "question": "最近 7 天每天点击量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "trend-10",
+      "category": "时间趋势分析",
+      "question": "最近 7 天每天曝光量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 7
+    },
+    {
+      "case_id": "anomaly-01",
+      "category": "异常归因",
+      "question": "最近 3 天 GMV 相比前 3 天变化了多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-02",
+      "category": "异常归因",
+      "question": "最近 3 天哪个城市对 GMV 变化拖累最大？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-03",
+      "category": "异常归因",
+      "question": "最近 3 天哪个品类对 GMV 变化拖累最大？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-04",
+      "category": "异常归因",
+      "question": "最近 3 天城市×品类组合里哪个拖累最大？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-05",
+      "category": "异常归因",
+      "question": "最近 3 天订单量相比前 3 天变化了多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-06",
+      "category": "异常归因",
+      "question": "最近 3 天点击量相比前 3 天变化了多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-07",
+      "category": "异常归因",
+      "question": "最近 3 天曝光量相比前 3 天变化了多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-08",
+      "category": "异常归因",
+      "question": "城市维度的贡献额加起来等于总变化吗？各城市贡献合计是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-09",
+      "category": "异常归因",
+      "question": "最近 3 天有多少个城市×品类组合是负贡献？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "anomaly-10",
+      "category": "异常归因",
+      "question": "最近 3 天 GMV 下降最明显的城市是哪个？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-01",
+      "category": "用户行为分析",
+      "question": "最近 7 天漏斗各环节的量是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-02",
+      "category": "用户行为分析",
+      "question": "最近 7 天点击率和下单转化率分别是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-03",
+      "category": "用户行为分析",
+      "question": "用户的复购率是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-04",
+      "category": "用户行为分析",
+      "question": "有多少用户只下过一单？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-05",
+      "category": "用户行为分析",
+      "question": "按 GMV 把用户分成高价值、中价值、低价值三档，各有多少人？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 3
+    },
+    {
+      "case_id": "behavior-06",
+      "category": "用户行为分析",
+      "question": "GMV 最高的用户是谁？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-07",
+      "category": "用户行为分析",
+      "question": "每个城市的下单用户数是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 4
+    },
+    {
+      "case_id": "behavior-08",
+      "category": "用户行为分析",
+      "question": "用户下单次数的分布是怎样的？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 2
+    },
+    {
+      "case_id": "behavior-09",
+      "category": "用户行为分析",
+      "question": "最近一天有多少活跃下单用户？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "behavior-10",
+      "category": "用户行为分析",
+      "question": "前 20% 商家贡献了多少 GMV？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-01",
+      "category": "复杂业务问题",
+      "question": "实验组人均 GMV 相对对照组提升了多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-02",
+      "category": "复杂业务问题",
+      "question": "实验的样本分流比例是否正常？两组各多少人？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 2
+    },
+    {
+      "case_id": "complex-03",
+      "category": "复杂业务问题",
+      "question": "实验两组的人均订单数分别是多少？护栏指标是否稳定？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 2
+    },
+    {
+      "case_id": "complex-04",
+      "category": "复杂业务问题",
+      "question": "哪个城市的下单转化率最差？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-05",
+      "category": "复杂业务问题",
+      "question": "哪个品类的客单价最高？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-06",
+      "category": "复杂业务问题",
+      "question": "各城市 GMV 占比是多少？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 4
+    },
+    {
+      "case_id": "complex-07",
+      "category": "复杂业务问题",
+      "question": "商家数量最多的城市是哪个？供给是否集中？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-08",
+      "category": "复杂业务问题",
+      "question": "最近 7 天的 GMV、订单量和客单价汇总是什么？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-09",
+      "category": "复杂业务问题",
+      "question": "最近 3 天 GMV 和订单量的变化方向一致吗？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    },
+    {
+      "case_id": "complex-10",
+      "category": "复杂业务问题",
+      "question": "城市×品类里 GMV 最高的组合是哪个？",
+      "passed": true,
+      "checks": {
+        "sql_correctness": true,
+        "completeness": true,
+        "factual_accuracy": true,
+        "traceability": true,
+        "requirement_understanding": null
+      },
+      "failures": [],
+      "row_count": 1
+    }
+  ],
+  "note": "不调用模型；衡量 SQL/结果/证据三层校验，不代表 NL2SQL 正确率。",
+  "generated_at": "2026-12-02T16:17:00"
+}

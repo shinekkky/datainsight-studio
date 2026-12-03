@@ -1,0 +1,29 @@
+{
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "effective_date": "2026-12-01",
+  "note": "演示价格配置：仅用于验证成本计算与展示链路，不代表任何供应商的实际报价。生产使用前请替换为采购合同价格，并保留 source 与 effective_date。",
+  "models": {
+    "claude-opus-5": {
+      "input": 1.0,
+      "output": 5.0,
+      "cache_read": 0.1,
+      "source": "demo-config",
+      "demo": true
+    },
+    "deepreasoning-gl-5.2": {
+      "input": 1.0,
+      "output": 5.0,
+      "cache_read": 0.1,
+      "source": "demo-config",
+      "demo": true
+    }
+  },
+  "default": {
+    "input": 1.0,
+    "output": 5.0,
+    "cache_read": 0.1,
+    "source": "demo-default",
+    "demo": true
+  }
+}

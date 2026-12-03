@@ -4,6 +4,7 @@
 > 单一事实源：`backend/analysis/metrics_catalog.py`
 > API：`GET /api/metrics`、`GET /api/metrics/{key}`
 > 页面：「指标中心」`/product/#/metrics`
+> 产品字段设计、口径版本与变更历史规划见 [docs/product/PRD_v1.0.md](product/PRD_v1.0.md) 第 6.4.1 节。
 
 ---
 
@@ -40,7 +41,9 @@
 | aov | 客单价（AOV） | 用户价值 | 认证 | 经营分析组 |
 | arpu | 人均 GMV | 用户价值 | 认证 | 增长实验组 |
 | repurchase_rate | 复购率 | 用户价值 | 观察 | 用户运营组 |
-| active_users | 下单用户数 | 核心规模 | 认证 | 用户运营组 |
+| retention | 留存率 | 用户价值 | 观察 | 用户运营组 |
+| revenue | 营收 | 核心规模 | 认证 | 财务数据组 |
+| active_users | 活跃用户（下单口径） | 核心规模 | 认证 | 用户运营组 |
 | shop_pareto | 商家集中度 | 用户价值 | 观察 | 商家运营组 |
 | ab_lift | 实验提升幅度 | 实验评估 | 认证 | 增长实验组 |
 | ab_p_value | 实验 p 值 | 实验评估 | 认证 | 增长实验组 |
@@ -62,7 +65,7 @@
 - 公式：`SUM(daily_metrics.gmv)`
 - 来源：`daily_metrics`
 - 粒度：日期 × 城市 × 品类
-- 口径注意：不扣除退款与补贴；演示数据为合成数据。
+- 口径注意：不扣除退款与补贴；演示数据为合成数据。「营收」不是 GMV 的别名，营收按支付成功流水统计（见 `revenue`）。
 
 **订单量**
 
@@ -77,11 +80,17 @@
 - 公式：`SUM(impressions)` / `SUM(clicks)`
 - 口径注意：曝光 UV 另算；点击后未下单也计入。
 
-**下单用户数**
+**营收**
+
+- 定义：统计周期内支付成功的资金流水金额。
+- 公式：`SUM(payments.pay_amount WHERE pay_status='success')`
+- 口径注意：与 GMV 不同；本口径未扣除退款，净营收需再减 `refund_amount`。
+
+**活跃用户（下单口径）**
 
 - 定义：统计周期内至少产生一笔成交订单的去重用户数。
 - 公式：`COUNT(DISTINCT user_orders.user_id)`
-- 口径注意：成交活跃口径，不是 App DAU。
+- 口径注意：成交活跃口径，不是 App 启动 DAU；不要把两者当作同义词。
 
 ### 3.2 转化效率
 
@@ -104,14 +113,19 @@
 
 **人均 GMV（ARPU）**
 
-- 公式：`SUM(user_orders.gmv) / COUNT(DISTINCT user_orders.user_id)`
-- 口径注意：分母是下单用户数，不是曝光用户数。
+- 公式：`SUM(orders.total_amount WHERE pay_status='success') / COUNT(DISTINCT experiment_assignments.user_id)`
+- 口径注意：A/B 实验的分母是**全部随机分流用户（含未下单用户，GMV 记 0）**；若业务看板只看下单用户，必须标记为「下单用户 ARPU」，两者不可混用。
 
 **复购率**
 
 - 公式：`COUNT(user_id WHERE order_count >= 2) / COUNT(DISTINCT user_id)`
 - 演示数据口径：7 天窗口。
-- 口径注意：演示数据每位用户固定 10 单，复购率天然偏高。
+- 口径注意：演示数据每位用户固定 10 单，复购率天然偏高。复购率不是留存率，不能互为别名。
+
+**留存率**
+
+- 公式：`COUNT(DISTINCT retained.user_id) / COUNT(DISTINCT cohort.user_id)`
+- 口径注意：演示数据用 user_orders 近似回访行为，真实留存应基于 sessions / events。
 
 **商家集中度（帕累托）**
 
@@ -123,7 +137,7 @@
 **实验提升幅度（lift）**
 
 - 公式：`(mean(treatment_gmv) - mean(control_gmv)) / mean(control_gmv)`
-- 口径注意：必须同时看显著性、置信区间和护栏。
+- 口径注意：均值按 `experiment_assignments` 的全部随机分流用户计算（含未下单用户）；必须同时看显著性、置信区间和护栏。
 
 **实验 p 值**
 

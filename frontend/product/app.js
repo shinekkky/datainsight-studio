@@ -48,6 +48,14 @@
     productMetrics: null,
     evalRuns: null,
     feedback: [],
+    tasks: [],
+    traces: [],
+    traceId: null,
+    traceDetail: null,
+    benchmark: null,
+    benchmarkResult: null,
+    experimentResult: null,
+    experimentType: null,
   };
 
   const ROUTES = {
@@ -59,11 +67,31 @@
     metrics: "指标中心",
     data: "数据管理",
     quality: "评测与质量",
+    traces: "执行 Trace",
+  };
+
+  const NODE_LABEL = {
+    intent: "意图识别",
+    schema_retrieval: "Schema 检索",
+    plan: "分析计划",
+    llm_call: "模型调用",
+    sql_generation: "SQL 生成",
+    sql_validation: "SQL 校验",
+    sql_execution: "SQL 执行",
+    error_repair: "错误修正",
+    result_validation: "结果校验",
+    conclusion: "结论生成",
+    evidence_validation: "证据校验",
+    analysis_execution: "分析执行",
   };
 
   const KIND_LABEL = {
+    overview: "经营总览",
     sql_query: "SQL 查询",
     anomaly: "异动诊断",
+    funnel: "转化漏斗",
+    retention: "留存复购",
+    dimension: "多维对比",
     segmentation: "分层分析",
     ab_experiment: "A/B 实验",
     report: "智能报告",
@@ -379,10 +407,10 @@
     const recent = (history.history || []).slice(0, 5);
     const recentHtml = recent.length
       ? `<div class="stack" style="gap:0">${recent.map((h) => `
-          <div class="kv" style="padding:9px 0;border-bottom:1px solid var(--line)">
+          <div class="kv" style="padding:9px 0;border-bottom:1px solid var(--line);${h.task_id ? "cursor:pointer" : ""}" ${h.task_id ? `data-task-id="${U.esc(h.task_id)}"` : ""}>
             <div style="min-width:0">
-              <div class="small" style="font-weight:700;color:var(--ink)">${U.esc(h.question || h.answer || h.kind).slice(0, 42)}</div>
-              <div class="tiny muted">${U.esc(KIND_LABEL[h.kind] || h.kind)} · ${U.esc((h.created_at || "").replace("T", " "))}</div>
+              <div class="small" style="font-weight:700;color:var(--ink)">${U.esc(h.question || h.answer || KIND_LABEL[h.kind] || h.kind).slice(0, 42)}</div>
+              <div class="tiny muted">${U.esc(KIND_LABEL[h.kind] || h.kind)} · ${U.esc((h.created_at || "").replace("T", " "))}${h.task_id ? ` · <span class="mono">${U.esc(h.task_id)}</span>` : ""}</div>
             </div>
             <div class="tiny muted nowrap">${h.mode ? pill(MODE_LABEL[h.mode] || h.mode, "plain") : ""}</div>
           </div>`).join("")}</div>`
@@ -395,6 +423,10 @@
       ["reports", "智能报告", "把指标、归因、建议组装成可导出的周报", "▧"],
     ];
 
+    const dq = overview.data_quality || {};
+    const dataStatus = dq.status || "normal";
+    const statusCls = dataStatus === "normal" ? "good" : dataStatus === "delayed" ? "warn" : "bad";
+    const lastUpdated = dq.last_updated ? String(dq.last_updated).replace("T", " ").slice(0, 16) : "—";
     setView(`
       <section class="card" style="padding:24px 24px 20px;background:linear-gradient(135deg,var(--surface) 0%,var(--series-1-soft) 120%)">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:18px;flex-wrap:wrap">
@@ -403,9 +435,11 @@
             <h1 class="page-title" style="font-size:30px;margin-top:10px">今天想了解什么？</h1>
             <p class="page-sub">用自然语言取数，用标准工作台做分析，用可验证的证据支撑决策。${state.apiOk ? "" : " 当前为原型模式，数据来自本地模拟。"}</p>
           </div>
-          <div class="tiny muted" style="text-align:right;line-height:1.7">
-            数据周期<br><b style="color:var(--ink)">${U.esc(overview.data_range?.start || "—")} ~ ${U.esc(overview.data_range?.end || "—")}</b><br>
-            ${U.esc(overview.data_quality?.source || "合成演示数据")}
+          <div class="tiny muted" style="text-align:right;line-height:1.8">
+            ${pill(`数据${dq.status_label || "状态未知"}`, statusCls)}<br>
+            数据周期 <b style="color:var(--ink)">${U.esc(overview.data_range?.start || "—")} ~ ${U.esc(overview.data_range?.end || "—")}</b><br>
+            最后更新 <b style="color:var(--ink)">${U.esc(lastUpdated)}</b><br>
+            ${U.esc(dq.source || "合成演示数据")}
           </div>
         </div>
         <form id="homeAsk" class="ask-hero-row" style="margin-top:18px">
@@ -415,6 +449,7 @@
         <div class="chips">
           ${["最近 7 天 GMV 趋势如何？", "哪个城市 GMV 最高？", "为什么最近 GMV 下降了？", "实验组的表现是否显著？"].map((q) => `<button class="chip" data-home-q="${U.esc(q)}">${U.esc(q)}</button>`).join("")}
         </div>
+        ${dataStatus !== "normal" ? `<div class="notice" style="margin-top:12px">${U.esc(dq.note || "数据状态需要关注，请先确认数据是否最新。")}</div>` : ""}
       </section>
 
       <div class="stat-grid" style="margin-top:18px">${kpis}</div>
@@ -422,8 +457,8 @@
       <div class="split-2" style="margin-top:18px">
         <div class="card">
           <div class="card-head">
-            <div><div class="card-title">今日异动</div><div class="card-sub">最近 3 天 vs 前 3 天，城市维度贡献额</div></div>
-            <a class="btn btn-sm btn-ghost" href="#/analysis">查看诊断 →</a>
+            <div><div class="card-title">异常提醒</div><div class="card-sub">最近 3 天 vs 前 3 天，城市维度贡献额</div></div>
+            <a class="btn btn-sm btn-ghost" href="#/analysis">查看异动诊断 →</a>
           </div>
           ${driversMixed ? `<div class="chart-legend">
             <span class="legend-item"><span class="legend-swatch" style="background:${U.cssVar("--series-1")}"></span>增长</span>
@@ -462,6 +497,8 @@
           </div>
           <div class="kv"><span class="k">数据源</span><span class="v">${U.esc(overview.data_quality?.source || "合成演示数据")}</span></div>
           <div class="kv"><span class="k">覆盖范围</span><span class="v">${U.esc(overview.data_range?.days || "—")} 天 · ${U.esc(overview.top_city?.name || "")} 等 4 城</span></div>
+          <div class="kv"><span class="k">最后更新</span><span class="v">${U.esc(lastUpdated)}</span></div>
+          <div class="kv"><span class="k">数据状态</span><span class="v">${U.esc(dataStatus === "normal" ? "正常" : dq.status_label || dataStatus)}</span></div>
           <div class="kv"><span class="k">指标口径</span><span class="v">${(metrics || []).length} 个已登记</span></div>
           <div class="kv"><span class="k">SQL 安全</span><span class="v">只读 SELECT · 超时中断</span></div>
           <div class="notice" style="margin-top:12px">${U.esc(overview.data_quality?.note || "演示数据，不代表真实业务表现。")}</div>
@@ -475,13 +512,21 @@
       if (q) goAsk(q);
     });
     $$("[data-home-q]").forEach((btn) => btn.addEventListener("click", () => goAsk(btn.dataset.homeQ)));
+    $$("[data-task-id]").forEach((el) => el.addEventListener("click", () => showTask(el.dataset.taskId)));
   }
 
   /* =====================================================================
      Ask
      ===================================================================== */
   async function renderAsk() {
-    await loadMetrics().catch(() => {});
+    const [overview] = await Promise.all([
+      safeGet("/api/business/overview", window.MOCK.overview).catch(() => state.overview),
+      loadMetrics().catch(() => {}),
+    ]);
+    if (overview) state.overview = overview;
+    const dq = state.overview?.data_quality || {};
+    const askLastUpdated = dq.last_updated ? String(dq.last_updated).replace("T", " ").slice(0, 16) : "—";
+    const askStatusCls = dq.status === "normal" ? "good" : dq.status === "delayed" ? "warn" : "bad";
     const lastQ = [...state.askHistory].reverse().find((x) => x.question)?.question || "";
     const defs = matchedMetrics(lastQ);
     const fallback = (state.metrics || []).find((m) => m.key === "gmv");
@@ -493,7 +538,7 @@
           <div class="e-title">问一个业务问题，不用写 SQL</div>
           <div>系统会检索指标口径、生成 SQL、执行并基于真实结果回答。每一步都可展开查看。</div>
           <div class="chips" style="justify-content:center">
-            ${["最近天津哪个品类的 GMV 最高？", "各城市 GMV 排名", "最近 7 天订单量趋势"].map((q) => `<button class="chip" data-ask-example="${U.esc(q)}">${U.esc(q)}</button>`).join("")}
+            ${["最近天津哪个品类的 GMV 最高？", "各城市 GMV 排名", "最近 7 天订单量趋势", "GMV 怎么样？"].map((q) => `<button class="chip" data-ask-example="${U.esc(q)}">${U.esc(q)}</button>`).join("")}
           </div>
         </div>`;
 
@@ -543,8 +588,9 @@
             <div class="scope-list">
               <div><span class="k">主表</span> daily_metrics（112 行）</div>
               <div><span class="k">明细</span> users / shops / user_orders</div>
-              <div><span class="k">时间</span> 2026-09-08 ~ 2026-09-14</div>
+              <div><span class="k">时间</span> ${U.esc(state.overview?.data_range?.start || "2026-09-08")} ~ ${U.esc(state.overview?.data_range?.end || "2026-09-14")}</div>
               <div><span class="k">维度</span> 城市 × 品类 × 日期</div>
+              <div><span class="k">更新</span> ${U.esc(askLastUpdated)} ${pill(`数据${dq.status_label || "未知"}`, askStatusCls)}</div>
             </div>
           </div>
           <div class="rail-card">
@@ -581,15 +627,64 @@
   function renderAskItem(item) {
     if (item.pending) {
       return `<div class="msg user"><div class="msg-bubble">${U.esc(item.question)}</div><div class="msg-avatar">你</div></div>
-        <div class="msg"><div class="msg-avatar">DI</div><div class="msg-bubble"><div class="answer-card"><div class="typing"><span class="dots"><span></span><span></span><span></span></span> 正在检索口径、生成 SQL 并执行查询…</div></div></div></div>`;
+        <div class="msg"><div class="msg-avatar">DS</div><div class="msg-bubble"><div class="answer-card"><div class="typing"><span class="dots"><span></span><span></span><span></span></span> 正在检索口径、生成 SQL 并执行查询…</div></div></div></div>`;
     }
     const user = `<div class="msg user"><div class="msg-bubble">${U.esc(item.question)}</div><div class="msg-avatar">你</div></div>`;
     if (item.error) {
-      return user + `<div class="msg"><div class="msg-avatar">DI</div><div class="msg-bubble"><div class="answer-card">
+      return user + `<div class="msg"><div class="msg-avatar">DS</div><div class="msg-bubble"><div class="answer-card">
         <div class="error-box"><b>这次没有完成：</b>${U.esc(item.error)}<br><span class="small muted">${state.askMode === "llm" ? "LLM 模式需要后端配置 ANTHROPIC_API_KEY；也可以切回规则模式 v1。" : "可以换一种问法，或查看右侧示例问题。"}</span></div>
       </div></div></div>`;
     }
-    return user + `<div class="msg"><div class="msg-avatar">DI</div><div class="msg-bubble">${answerCard(item)}</div></div>`;
+    const status = item.status || item.result?.status || "ok";
+    if (status !== "ok") {
+      return user + `<div class="msg"><div class="msg-avatar">DS</div><div class="msg-bubble">${renderAskStatus(item, status)}</div></div>`;
+    }
+    return user + `<div class="msg"><div class="msg-avatar">DS</div><div class="msg-bubble">${answerCard(item)}</div></div>`;
+  }
+
+  function renderAskStatus(item, status) {
+    const r = item.result || {};
+    const suggestions = r.suggestions || [];
+    const chipHtml = suggestions.length
+      ? `<div class="chips" style="margin-top:12px">${suggestions.map((q) => `<button class="chip" data-ask-suggestion="${U.esc(q)}">${U.esc(q)}</button>`).join("")}</div>`
+      : "";
+    const meta = `<div class="answer-meta">${pill(item.mode === "llm" ? "LLM 模式 v2" : "规则模式 v1", item.mode === "llm" ? "orange" : "info")}${item.latency ? pill(`${Math.round(item.latency)} ms`, "plain") : ""}${r.task_id ? pill(`任务 ${r.task_id}`, "plain") : ""}</div>`;
+    if (status === "needs_clarification") {
+      const missing = (r.missing || []).map((x) => `<span class="pill warn" style="margin:2px">${U.esc(x)}</span>`).join("");
+      return `<div class="answer-card">
+        ${meta}
+        <div class="answer-text"><b>还差一点信息。</b> ${U.esc(r.answer || "请补充时间范围、指标或分析维度。")}</div>
+        ${missing ? `<div style="margin-top:10px"><div class="tiny muted" style="margin-bottom:6px">需要补充</div>${missing}</div>` : ""}
+        ${chipHtml}
+        <details class="trace" style="margin-top:10px"><summary>为什么不能直接回答？</summary>
+          <div class="step-text">缺少时间范围或维度时，系统不猜默认值，避免给出看似正确但口径不明的结论。</div>
+        </details>
+      </div>`;
+    }
+    if (status === "insufficient_data") {
+      return `<div class="answer-card">
+        ${meta}
+        <div class="answer-text"><b>当前数据不足以支持结论。</b> ${U.esc(r.answer || "查询结果为空或样本不足，系统不会据此生成业务结论。")}</div>
+        <div class="notice" style="margin-top:10px">可以放宽时间范围、减少筛选条件，或先到「数据管理」确认数据覆盖范围。</div>
+        ${chipHtml}
+      </div>`;
+    }
+    if (status === "unsupported") {
+      return `<div class="answer-card">
+        ${meta}
+        <div class="answer-text"><b>这个问题暂不支持。</b> ${U.esc(r.answer || "当前版本只覆盖预设的取数与分析问法。")}</div>
+        ${chipHtml}
+        <div class="answer-tools" style="margin-top:12px">
+          <a class="btn btn-sm btn-primary" href="#/analysis">去指标分析</a>
+          <button class="btn btn-sm" data-ask-mode="llm">切换 LLM 模式 v2</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="answer-card">
+      ${meta}
+      <div class="error-box"><b>这次没有完成：</b>${U.esc(r.error || r.answer || "未知错误")}</div>
+      ${chipHtml}
+    </div>`;
   }
 
   function traceSteps(item) {
@@ -621,6 +716,7 @@
     const chart = inferChart(rows);
     const truncated = r.truncated ? pill("结果已截断", "warn") : "";
     const model = r.model ? pill(r.model, "plain") : "";
+    const task = r.task_id ? pill(`任务 ${r.task_id}`, "plain") : "";
     const tokens = r.usage && (r.usage.input_tokens || r.usage.output_tokens)
       ? pill(`${r.usage.input_tokens || 0} in / ${r.usage.output_tokens || 0} out`, "plain")
       : "";
@@ -629,7 +725,7 @@
         ${pill(modeLabel, item.mode === "llm" ? "orange" : "info")}
         ${pill(`${rows.length} 行结果`, "plain")}
         ${item.latency ? pill(`${Math.round(item.latency)} ms`, "plain") : ""}
-        ${truncated}${model}${tokens}
+        ${truncated}${model}${tokens}${task}
       </div>
       <div class="answer-text">${U.esc(r.answer || "（无文本回答）")}</div>
       ${chart}
@@ -680,6 +776,17 @@
         if (item?.result?.sql && navigator.clipboard) {
           navigator.clipboard.writeText(item.result.sql).then(() => toast("SQL 已复制"));
         }
+        return;
+      }
+      const suggestion = e.target.closest("[data-ask-suggestion]");
+      if (suggestion) {
+        askQuestion(suggestion.dataset.askSuggestion);
+        return;
+      }
+      const modeBtn = e.target.closest("[data-ask-mode]");
+      if (modeBtn) {
+        state.askMode = modeBtn.dataset.askMode;
+        renderAsk();
       }
     });
   }
@@ -713,15 +820,20 @@
       item.result = result;
       item.latency = performance.now() - started;
       item.pending = false;
-      if (result.error) {
+      item.status = result.status || (result.error ? "failed" : (result.rows?.length ? "ok" : result.sql ? "insufficient_data" : "needs_clarification"));
+      if (result.error && item.status === "ok") {
         item.error = result.error;
-        track("task_failed", "ask", { status: "error", duration_ms: item.latency });
-      } else {
+        item.status = "failed";
+      }
+      if (item.status === "ok") {
         track("task_completed", "ask", { status: "success", duration_ms: item.latency });
+      } else {
+        track("task_failed", "ask", { status: item.status, duration_ms: item.latency });
       }
     } catch (e) {
       item.pending = false;
       item.error = e.message || String(e);
+      item.status = "failed";
       item.latency = performance.now() - started;
       track("task_failed", "ask", { status: "error", duration_ms: item.latency });
     }
@@ -824,6 +936,30 @@
     });
     const rerun = $("#anomalyRun");
     if (rerun) rerun.addEventListener("click", loadAnalysisTab);
+    $$("[data-tab-link]").forEach((a) => a.addEventListener("click", (e) => {
+      e.preventDefault();
+      state.analysisTab = a.dataset.tabLink;
+      renderAnalysis();
+    }));
+  }
+
+  function taskNote(label, data) {
+    return data && data.task_id ? `${label} · ${data.task_id}` : label;
+  }
+
+  function fiveQuestionsCard(items, note = "") {
+    return `<div class="card" style="margin-bottom:16px">
+      <div class="card-head">
+        <div><div class="card-title">结论五问</div><div class="card-sub">变化是什么 → 集中在哪里 → 哪些因素可能相关 → 证据是什么 → 下一步做什么</div></div>
+        ${note ? pill(note, "plain") : ""}
+      </div>
+      <div class="step-list" style="margin-top:2px">
+        ${items.map((x) => `<div class="step-item">
+          <div class="step-num">${U.esc(x.n)}</div>
+          <div class="step-body"><div class="step-title">${U.esc(x.q)}</div><div class="step-text">${x.a}</div></div>
+        </div>`).join("")}
+      </div>
+    </div>`;
   }
 
   async function overviewTab() {
@@ -831,6 +967,15 @@
     state.overview = o;
     await loadMetrics().catch(() => {});
     const metric = (state.metrics || []).find((m) => m.key === state.analysisMetric);
+    const gmvKpi = (o.kpis || []).find((k) => k.key === "gmv") || (o.kpis || [])[0];
+    const topDriver = (o.anomaly_preview || [])[0];
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: gmvKpi ? `${U.esc(gmvKpi.label)} 当前周期 ${U.fmtValue(gmvKpi.value, gmvKpi.format)}，对比期 ${U.fmtValue(gmvKpi.baseline, gmvKpi.format)}，${U.esc(deltaInfo(gmvKpi).text)}。` : "暂无可用指标。" },
+      { n: "2", q: "变化集中在哪里？", a: topDriver ? `城市维度贡献最大的变化来自 <b>${U.esc(topDriver.name)}</b>：${U.signedMoney(topDriver.change)}，贡献占比 ${U.pct(topDriver.contribution_ratio)}。` : "当前维度没有明显变化。" },
+      { n: "3", q: "哪些因素可能相关？", a: "总览只展示 KPI 与贡献预览；具体归因需要进入异动诊断。这里描述的是相关与贡献，不判定因果。" },
+      { n: "4", q: "证据是什么？", a: `数据周期 ${U.esc(o.data_range.start)} ~ ${U.esc(o.data_range.end)}（${U.esc(o.data_range.days)} 天），对比期 ${U.esc(o.baseline_period.start)} ~ ${U.esc(o.baseline_period.end)}；指标口径见指标中心。` },
+      { n: "5", q: "接下来怎么办？", a: `<a href="#/analysis" data-tab-link="anomaly">进入异动诊断</a>定位贡献维度，或直接<a href="#/reports">生成经营报告</a>。` },
+    ], taskNote("总览", o));
     const gmvSeries = [{ name: "GMV", points: o.trend.map((t) => ({ x: t.date, y: t.gmv })) }];
     const chart = U.lineChart(gmvSeries, { area: true, compactY: true, height: 280, label: "GMV 趋势" });
     const mini = [["订单量", "orders", (v) => U.num(v)], ["点击率", "ctr", U.pct], ["客单价", "aov", (v) => U.money(v, 0)]]
@@ -857,6 +1002,7 @@
     );
     return `
       <div class="stat-grid">${o.kpis.map(statTile).join("")}</div>
+      ${five}
       <div class="split-2" style="margin-top:16px">
         <div class="card">
           <div class="card-head">
@@ -896,6 +1042,16 @@
       note: `贡献占比 ${U.pct(x.contribution_ratio)}`,
     }));
     const driversMixed = drivers.some((x) => x.value < 0);
+    const topDriversText = (d.top_drivers || []).slice(0, 3)
+      .map((x) => `${x.city}·${x.category} ${U.signedMoney(x.change)}（贡献 ${U.pct(x.contribution_ratio)}）`)
+      .join("；") || "当前没有明显驱动维度";
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: `${U.esc(d.metric_label)} 从对比期 ${U.money(d.baseline_period.total)} 变为当前 ${U.money(d.current_period.total)}，变化 <b>${U.signedMoney(d.change.absolute)}</b>（${U.pct(d.change.relative)}）。` },
+      { n: "2", q: "变化集中在哪里？", a: U.esc(topDriversText) + "。" },
+      { n: "3", q: "哪些因素可能相关？", a: "贡献度拆解指出变化集中的城市 × 品类；这是相关与贡献，不是确定的因果结论。下一步应结合漏斗或单变量实验验证。" },
+      { n: "4", q: "证据是什么？", a: U.esc(d.evidence || "见下方贡献明细。") },
+      { n: "5", q: "接下来怎么办？", a: `<a href="#/analysis" data-tab-link="funnel">查看转化漏斗</a>定位损耗环节，或<a href="#/reports">生成专题报告</a>沉淀结论。` },
+    ], taskNote(d.metric_label, d));
     const table = dataTable(
       [
         { key: "city", label: "城市" },
@@ -916,6 +1072,11 @@
         <button class="btn btn-sm" id="anomalyRun">重新诊断</button>
         <span class="tag-note">指标：${U.esc(d.metric_label)} · 贡献度之和恒等于总变化</span>
       </div>
+      <div class="table-note" style="margin:-4px 0 14px">
+        当前异动诊断支持 GMV / 订单量 / 点击量 / 曝光量；下单转化率请在「转化漏斗」查看。
+        渠道字段尚未接入，当前用城市 × 品类承接。
+      </div>
+      ${five}
       <div class="stat-grid">
         <div class="stat"><div class="stat-label">当前周期</div><div class="stat-value">${U.money(d.current_period.total)}</div><div class="stat-note">${U.esc(d.current_period.start)} ~ ${U.esc(d.current_period.end)}</div></div>
         <div class="stat"><div class="stat-label">对比期</div><div class="stat-value">${U.money(d.baseline_period.total)}</div><div class="stat-note">${U.esc(d.baseline_period.start)} ~ ${U.esc(d.baseline_period.end)}</div></div>
@@ -958,6 +1119,14 @@
       { key: "ctr", label: "CTR", num: true, fmt: (v) => U.pct(v) },
       { key: "order_cvr", label: "点击转化", num: true, fmt: (v) => U.pct(v) },
     ];
+    const stageText = (d.stages || []).map((s) => `${s.label} ${U.num(s.value)}`).join(" → ");
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: U.esc(d.answer || `${stageText}。`) },
+      { n: "2", q: "变化集中在哪里？", a: `最大损耗环节是 <b>${U.esc(d.bottleneck?.label || "—")}</b>：${U.esc(d.bottleneck?.hint || "")}` },
+      { n: "3", q: "哪些因素可能相关？", a: "漏斗只定位损耗环节，不直接判定原因；建议一次只改一个环节做单变量实验，避免把多个改动混在一起。" },
+      { n: "4", q: "证据是什么？", a: `统计窗口 ${U.esc(d.window?.start || "—")} ~ ${U.esc(d.window?.end || "—")}；CTR = 点击 / 曝光，点击转化 = 下单 / 点击，且先汇总再相除。` },
+      { n: "5", q: "接下来怎么办？", a: `<a href="#/experiment">设计 A/B 实验</a>验证损耗环节的优化方案，或<a href="#/reports">生成报告</a>。` },
+    ], taskNote("漏斗", d));
     return `
       <div class="inline-controls" style="margin-bottom:14px">
         <span class="small muted">拆分维度</span>
@@ -967,6 +1136,7 @@
         </select>
         <span class="tag-note">最近 7 天 · ${U.esc(d.window.start)} ~ ${U.esc(d.window.end)}</span>
       </div>
+      ${five}
       <div class="split-2">
         <div class="card">
           <div class="card-head"><div><div class="card-title">曝光 → 点击 → 下单</div><div class="card-sub">条形长度按相对曝光的比例绘制</div></div></div>
@@ -976,7 +1146,7 @@
         <div class="card">
           <div class="card-head"><div><div class="card-title">分维度转化</div><div class="card-sub">先汇总再相除，避免小流量日期拉偏</div></div></div>
           ${dataTable(cols, d.by_dimension || [])}
-          <div class="table-note">CTR = 点击 / 曝光；点击转化 = 下单 / 点击。分母为 0 时记 0。</div>
+          <div class="table-note">CTR = 点击 / 曝光；点击转化 = 下单 / 点击。分母为 0 时记 0。数据源：daily_metrics（合成演示数据）。</div>
         </div>
       </div>
     `;
@@ -985,6 +1155,13 @@
   async function retentionTab() {
     const d = await safeGet("/api/business/retention", window.MOCK.retention);
     const dist = (d.activity_distribution || d.distribution || []).map((x) => ({ label: x.bucket, value: x.users, note: `占比 ${U.pct(x.share)}` }));
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: `复购率 <b>${U.pct(d.repurchase_rate)}</b>（${d.repeat_users} / ${d.total_users} 人），D1 回访率 ${U.pct(d.d1_retention || 0)}，人均 ${U.num(d.avg_orders_per_user, 1)} 单。` },
+      { n: "2", q: "变化集中在哪里？", a: "本页展示整体留存口径；分城市 / 品类差异请到「用户/商家分层」与「多维对比」查看。" },
+      { n: "3", q: "哪些因素可能相关？", a: `${U.esc(d.caveats || "")} 这是口径限制，不能直接当作业务原因。` },
+      { n: "4", q: "证据是什么？", a: `观察窗口 ${U.esc(d.window.start)} ~ ${U.esc(d.window.end)}；Cohort 按首单日期分组，展示 D0–D6 回访率。` },
+      { n: "5", q: "接下来怎么办？", a: `<a href="#/analysis" data-tab-link="segments">查看用户分层</a>判断差异是否集中在某类用户，或<a href="#/reports">生成报告</a>。` },
+    ], taskNote("留存", d));
     return `
       <div class="stat-grid">
         <div class="stat"><div class="stat-label">复购率</div><div class="stat-value">${U.pct(d.repurchase_rate)}</div><div class="stat-note">${d.repeat_users} / ${d.total_users} 人</div></div>
@@ -992,6 +1169,7 @@
         <div class="stat"><div class="stat-label">人均订单数</div><div class="stat-value">${U.num(d.avg_orders_per_user, 1)}</div><div class="stat-note">单 / 人</div></div>
         <div class="stat"><div class="stat-label">人均 GMV</div><div class="stat-value">${U.money(d.avg_gmv_per_user)}</div><div class="stat-note">元 / 人</div></div>
       </div>
+      ${five}
       <div class="split-2" style="margin-top:16px">
         <div class="card">
           <div class="card-head"><div><div class="card-title">Cohort 留存热力图</div><div class="card-sub">按首单日期分组，D0-D6 回访率</div></div></div>
@@ -1004,6 +1182,7 @@
           <div class="divider"></div>
           <div class="kv"><span class="k">观察窗口</span><span class="v">${U.esc(d.window.start)} ~ ${U.esc(d.window.end)}</span></div>
           <div class="kv"><span class="k">口径提醒</span><span class="v" style="font-weight:500;color:var(--ink-3);max-width:220px">订单频次被固定为 10 单，因此用活跃天数补充观察</span></div>
+          <div class="table-note">复购率 = 下单次数 ≥ 2 的用户 / 下单用户；D1 回访率 = 首单次日仍活跃用户 / cohort 用户。数据源：user_orders（合成演示数据）。</div>
         </div>
       </div>
     `;
@@ -1015,7 +1194,16 @@
       safeGet("/api/business/segments/shops", window.MOCK.shops),
     ]);
     const tiers = (users.segments || []).map((s) => ({ label: s.tier, value: s.gmv, note: `${s.user_count} 人 · 占比 ${U.pct(s.gmv_share)}` }));
+    const highTier = (users.segments || [])[0];
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: `${U.esc(users.answer || "")} ${U.esc(shops.answer || "")}` },
+      { n: "2", q: "变化集中在哪里？", a: highTier ? `用户侧：${U.esc(highTier.tier)} ${highTier.user_count} 人，贡献 ${U.pct(highTier.gmv_share)} GMV；商家侧：前 20% 商家贡献 ${U.pct(shops.pareto?.top_20pct_shop_share || 0)} GMV。` : "暂无分层数据。" },
+      { n: "3", q: "哪些因素可能相关？", a: "分层只描述结构集中度，不判定原因；头部集中可能来自供给、品类结构或用户行为，需要结合多维与漏斗继续看。" },
+      { n: "4", q: "证据是什么？", a: `共 ${users.total_users} 个下单用户；用户按累计 GMV 切三档，商家按 GMV 排序计算前 20% 集中度。` },
+      { n: "5", q: "接下来怎么办？", a: `<a href="#/analysis" data-tab-link="dimension">查看多维对比</a>确认集中在哪些城市 / 品类，或<a href="#/reports">生成报告</a>。` },
+    ], taskNote("分层", users));
     return `
+      ${five}
       <div class="split-2">
         <div class="card">
           <div class="card-head"><div><div class="card-title">用户价值分层</div><div class="card-sub">按累计 GMV 从高到低切三档</div></div>${pill(`共 ${users.total_users} 人`, "plain")}</div>
@@ -1048,11 +1236,20 @@
   }
 
   async function dimensionTab() {
-    const d = await safeGet(`/api/business/dimension?metric=${state.analysisMetric}&dimension=${state.dimensionDim}`, window.MOCK.anomaly);
+    const path = `/api/business/dimension?metric=${state.analysisMetric}&dimension=${state.dimensionDim}`;
+    const d = await safeGet(path, window.mockFor ? window.mockFor(path) : window.MOCK.anomaly);
     const metricLabel = d.metric_label || state.analysisMetric;
     const isMoney = state.analysisMetric === "gmv";
     const fmt = isMoney ? (v) => U.money(v) : (v) => U.num(v);
     const rows = (d.rows || []).map((r) => ({ label: r.name, value: r.current, note: `变化 ${isMoney ? U.signedMoney(r.change) : U.signed(r.change)}` }));
+    const topRow = (d.rows || [])[0];
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: `${U.esc(metricLabel)} 当前周期合计 ${fmt(d.total_current || 0)}，变化 <b>${isMoney ? U.signedMoney(d.total_change || 0) : U.signed(d.total_change || 0)}</b>。` },
+      { n: "2", q: "变化集中在哪里？", a: topRow ? `当前 ${state.dimensionDim === "city" ? "城市" : "品类"} 中，${U.esc(topRow.name)} 规模最大（${fmt(topRow.current)}），贡献占比 ${U.pct(topRow.contribution_ratio)}。` : "暂无维度数据。" },
+      { n: "3", q: "哪些因素可能相关？", a: "多维对比展示维度结构，不直接判定原因；需要结合异动诊断与漏斗继续验证。" },
+      { n: "4", q: "证据是什么？", a: `对比期 ${U.esc(d.baseline_period?.start || "—")} ~ ${U.esc(d.baseline_period?.end || "—")}，当前期 ${U.esc(d.current_period?.start || "—")} ~ ${U.esc(d.current_period?.end || "—")}；指标口径见指标中心。` },
+      { n: "5", q: "接下来怎么办？", a: `<a href="#/analysis" data-tab-link="anomaly">进入异动诊断</a>看贡献拆解，或<a href="#/reports">生成报告</a>。` },
+    ], taskNote(metricLabel, d));
     return `
       <div class="inline-controls" style="margin-bottom:14px">
         <span class="small muted">拆分维度</span>
@@ -1062,6 +1259,7 @@
         </select>
         <span class="tag-note">指标：${U.esc(metricLabel)} · 最近 3 天 vs 前 3 天</span>
       </div>
+      ${five}
       <div class="split-2">
         <div class="card">
           <div class="card-head"><div><div class="card-title">${U.esc(metricLabel)} 分维度对比</div><div class="card-sub">当前周期规模</div></div></div>
@@ -1125,6 +1323,13 @@
       ["样本量", U.num(d.sample.total_users), `${d.sample.control_users} vs ${d.sample.treatment_users}`],
       ["检验方法", "z 检验", "Welch t 大样本近似"],
     ].map(([l, v, h]) => `<div class="validity"><div class="l">${l}</div><div class="v">${v}</div><div class="h">${h}</div></div>`).join("");
+    const five = fiveQuestionsCard([
+      { n: "1", q: "发生了什么？", a: `主指标人均 GMV 从对照组 ${U.money(d.control.avg_gmv)} 变为实验组 ${U.money(d.treatment.avg_gmv)}，相对提升 <b>${lift >= 0 ? "+" : ""}${U.pct(lift)}</b>。` },
+      { n: "2", q: "变化集中在哪里？", a: `差异体现在实验组整体；SRM 检查${d.srm.pass ? "通过" : "异常"}（p=${d.srm.p_value.toFixed(4)}，实际实验组占比 ${U.pct(d.srm.observed_ratio)}）。` },
+      { n: "3", q: "哪些因素可能相关？", a: `本次主动变更是「${U.esc(exp.name)}」。在分流、样本与护栏都通过前，只能把它视为待验证的相关因素，不直接写成因果。` },
+      { n: "4", q: "证据是什么？", a: `双侧 z 检验 p=${d.statistical_test.p_value.toFixed(4)}，95% CI [${U.pct(d.confidence_interval.low_relative)}, ${U.pct(d.confidence_interval.high_relative)}]，样本 ${U.num(d.sample.total_users)} 人；SRM 与护栏见下方。` },
+      { n: "5", q: "接下来怎么办？", a: `${U.esc(decision.label)}：${U.esc((decision.next_steps || [])[0] || decision.summary)}` },
+    ], taskNote("实验", d));
 
     setView(`
       <div class="page-head">
@@ -1165,6 +1370,8 @@
         </div>
       </div>
 
+      ${five}
+
       <div class="split-2" style="margin-top:16px">
         <div class="card">
           <div class="card-head"><div><div class="card-title">主指标对比</div><div class="card-sub">人均 GMV（元 / 人）</div></div></div>
@@ -1196,6 +1403,16 @@
         <div class="card-head"><div><div class="card-title">统计有效性检查</div><div class="card-sub">先确认实验本身可信，再谈业务结论</div></div></div>
         <div class="validity-grid">${valid}</div>
         <div class="notice" style="margin-top:12px">${U.esc(d.power.note)} ${U.esc(d.srm.note)} 实验数据为合成演示数据，结论仅用于展示评估方法。</div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><div><div class="card-title">口径与数据范围</div><div class="card-sub">结论成立的前提，和主指标一样重要</div></div></div>
+        <div class="metric-detail-grid">
+          <div class="detail-block"><div class="l">主指标口径</div><div class="v">人均 GMV = GMV / 下单用户数</div></div>
+          <div class="detail-block"><div class="l">实验周期</div><div class="v">${U.esc(exp.start)} ~ ${U.esc(exp.end)}</div></div>
+          <div class="detail-block"><div class="l">数据源</div><div class="v">user_orders / users（合成演示数据）</div></div>
+          <div class="detail-block"><div class="l">结论边界</div><div class="v">SRM 异常时结论不可用；合成数据不代表真实业务提升</div></div>
+        </div>
       </div>
     `);
 
@@ -1370,19 +1587,28 @@
     const typeLabel = { weekly: "经营周报", experiment: "实验复盘", adhoc: "专题分析" };
     const sections = (r.sections || []).map(renderReportSection).join("");
     const generated = r.meta?.generated_at || r.created_at || "";
+    const dataUpdated = r.meta?.data_updated_at ? String(r.meta.data_updated_at).replace("T", " ").slice(0, 16) : "—";
     return `<div class="report-preview">
       <div class="report-head">
         <div class="report-title">${U.esc(r.title)}</div>
         <div class="report-meta">
+          <span>报告编号：${U.esc(r.meta?.report_no || "—")}</span>
+          <span>分析任务号：${U.esc(r.meta?.task_id || r.task_id || "—")}</span>
           <span>${U.esc(typeLabel[r.report_type] || r.report_type_label || r.report_type)}</span>
-          <span>${U.esc(r.period?.start || "")} ~ ${U.esc(r.period?.end || "")}</span>
+          <span>统计范围：${U.esc(r.period?.start || "")} ~ ${U.esc(r.period?.end || "")}</span>
+          <span>生成时间：${U.esc(String(generated).replace("T", " "))}</span>
+          <span>数据更新时间：${U.esc(dataUpdated)}</span>
+          <span>口径版本：${U.esc(r.meta?.metric_version || "V1.0")}</span>
           <span>主指标：${U.esc(r.metric_label || r.metric || "GMV")}</span>
-          <span>生成于 ${U.esc(String(generated).replace("T", " "))}</span>
+        </div>
+        <div class="report-meta" style="margin-top:4px">
+          <span>数据来源：${U.esc(r.meta?.data_source || "合成演示数据")}</span>
         </div>
         <div class="gap-8" style="margin-top:10px">
           ${pill("规则化分析", "info")}
           ${pill("可复核", "plain")}
           ${pill("合成演示数据", "warn")}
+          ${r.meta?.data_status && r.meta.data_status !== "normal" ? pill(`数据${r.meta.data_status === "delayed" ? "延迟" : "异常"}`, "warn") : ""}
         </div>
       </div>
       ${sections}
@@ -1407,10 +1633,14 @@
     const body = (() => {
       if (s.kind === "text") return `<p>${U.esc(s.body)}</p>`;
       if (s.kind === "kpis") {
-        return `<div class="report-kpis">${(d.items || []).map((k) => {
+        const kpiBody = `<div class="report-kpis">${(d.items || []).map((k) => {
           const info = deltaInfo(k);
           return `<div class="report-kpi"><div class="l">${U.esc(k.label)}</div><div class="v">${U.fmtValue(k.value, k.format)}</div><div class="d ${info.cls}">${info.arrow} ${info.text}</div></div>`;
         }).join("")}</div>`;
+        const windowNote = d.current_period && d.baseline_period
+          ? `<div class="tiny muted" style="margin-top:8px">KPI 对比窗口：${U.esc(d.current_period.start)} ~ ${U.esc(d.current_period.end)} vs ${U.esc(d.baseline_period.start)} ~ ${U.esc(d.baseline_period.end)}（报告统计范围见标题）</div>`
+          : "";
+        return kpiBody + windowNote;
       }
       if (s.kind === "anomaly") {
         const drivers = (d.top_drivers || []).slice(0, 6).map((x) => ({ label: `${x.city || ""}·${x.category || ""}`, value: x.change }));
@@ -1595,13 +1825,22 @@
       </div>
       <div class="definition" style="margin-top:0"><div class="desc">${U.esc(m.definition)}</div><div class="formula">${U.esc(m.formula)}</div></div>
       <div class="metric-detail-grid" style="margin-top:16px">
+        <div class="detail-block"><div class="l">指标编码</div><div class="v">${U.esc(m.key)}</div></div>
+        <div class="detail-block"><div class="l">指标类型</div><div class="v">${U.esc(m.metric_type || "—")}</div></div>
+        <div class="detail-block"><div class="l">统计周期</div><div class="v">${U.esc(m.period || m.grain || "—")}</div></div>
+        <div class="detail-block"><div class="l">口径版本</div><div class="v">${U.esc(m.version || "V1.0")}</div></div>
         <div class="detail-block"><div class="l">数据源</div><div class="v">${U.esc(m.source)}</div></div>
         <div class="detail-block"><div class="l">统计粒度</div><div class="v">${U.esc(m.grain)}</div></div>
         <div class="detail-block"><div class="l">负责团队</div><div class="v">${U.esc(m.owner)}</div></div>
-        <div class="detail-block"><div class="l">更新频率</div><div class="v">${U.esc(m.freshness)}</div></div>
+        <div class="detail-block"><div class="l">数据更新频率</div><div class="v">${U.esc(m.freshness)}</div></div>
+        <div class="detail-block"><div class="l">口径更新时间</div><div class="v">${U.esc(m.updated_at || "—")}</div></div>
         <div class="detail-block" style="grid-column:1/-1"><div class="l">维度</div><div class="v">${(m.dimensions || []).map((x) => `<span class="pill plain" style="margin:2px">${U.esc(x)}</span>`).join("")}</div></div>
+        <div class="detail-block" style="grid-column:1/-1"><div class="l">适用场景</div><div class="v">${(m.scenarios || []).map((x) => `<span class="pill info" style="margin:2px">${U.esc(x)}</span>`).join("") || "—"}</div></div>
         <div class="detail-block" style="grid-column:1/-1"><div class="l">口径注意事项</div><div class="v">${U.esc(m.caveats)}</div></div>
         ${(m.related || []).length ? `<div class="detail-block" style="grid-column:1/-1"><div class="l">相关指标</div><div class="v">${m.related.map((x) => `<a href="#/metrics" data-related="${U.esc(x)}">${U.esc(x)}</a>`).join(" · ")}</div></div>` : ""}
+        <div class="detail-block" style="grid-column:1/-1"><div class="l">变更历史</div><div class="v">
+          ${(m.change_history || []).map((h) => `<div class="kv" style="padding:6px 0;border-bottom:1px solid var(--line)"><span class="k">${U.esc(h.version)} · ${U.esc(h.date)}</span><span class="v" style="font-weight:500;color:var(--ink-3)">${U.esc(h.change)}</span></div>`).join("") || "—"}
+        </div></div>
       </div>
     `);
     $$("[data-related]", $("#modal")).forEach((a) => a.addEventListener("click", (e) => {
@@ -1725,18 +1964,238 @@
   }
 
   /* =====================================================================
+     Execution traces
+     ===================================================================== */
+  const TRACE_STATUS = {
+    success: ["成功", "good"],
+    failed: ["失败", "bad"],
+    running: ["进行中", "warn"],
+    skipped: ["跳过", "plain"],
+    needs_review: ["待复核", "warn"],
+    needs_clarification: ["待补充", "warn"],
+    insufficient_data: ["数据不足", "warn"],
+    unsupported: ["不支持", "warn"],
+  };
+
+  function tracePill(status) {
+    const s = TRACE_STATUS[status] || [status || "未知", "plain"];
+    return pill(s[0], s[1]);
+  }
+
+  function renderWaterfall(trace) {
+    const steps = trace.steps || [];
+    if (!steps.length) return `<div class="chart-empty">这次执行没有留下节点记录。</div>`;
+    const total = Math.max(
+      Number(trace.total_duration_ms) || 0,
+      steps.reduce((sum, s) => sum + (Number(s.duration_ms) || 0), 0),
+      1
+    );
+    let cursor = 0;
+    const rows = steps.map((s) => {
+      const dur = Number(s.duration_ms) || 0;
+      const left = (cursor / total) * 100;
+      const width = Math.max((dur / total) * 100, 1.2);
+      cursor += dur;
+      const status = s.status || "success";
+      return `<div class="wf">
+        <div class="wf-row">
+          <div class="wf-node"><span class="wf-dot ${U.esc(status)}"></span>${U.esc(NODE_LABEL[s.step_name] || s.step_name)}</div>
+          <div class="wf-track"><div class="wf-bar ${U.esc(status)}" style="left:${left}%;width:${width}%"></div></div>
+          <div class="wf-ms">${U.num(dur, dur < 10 ? 1 : 0)}ms${s.retry_count ? ` · 重试 ${s.retry_count}` : ""}</div>
+        </div>
+        ${(s.input_summary || s.output_summary || s.error_message) ? `<div class="wf-detail">
+          ${s.input_summary ? `<div><b>输入</b>${U.esc(s.input_summary)}</div>` : ""}
+          ${s.output_summary ? `<div><b>输出</b>${U.esc(s.output_summary)}</div>` : ""}
+          ${s.error_message ? `<div class="wf-error">失败原因：${U.esc(s.error_message)}</div>` : ""}
+        </div>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="waterfall">${rows}</div>`;
+  }
+
+  function renderTraceDetail(trace) {
+    const meta = trace.meta || {};
+    const claims = meta.claims || [];
+    const evidence = trace.evidence || [];
+    const evidenceTable = dataTable(
+      [
+        { key: "evidence_id", label: "证据", fmt: (v) => v },
+        { key: "source_query", label: "查询", fmt: (v) => String(v || "—").slice(0, 90) },
+        { key: "result_summary", label: "结果摘要" },
+        { key: "observed_value", label: "观测值", num: true, fmt: (v) => (v == null ? "—" : U.num(v, 2)) },
+        { key: "baseline_value", label: "基线值", num: true, fmt: (v) => (v == null ? "—" : U.num(v, 2)) },
+        {
+          key: "verification_status",
+          label: "证据状态",
+          html: (r) => {
+            const map = { verified: ["已复核", "good"], unverified: ["待复核", "bad"], unreferenced: ["未被引用", "plain"] };
+            const s = map[r.verification_status] || [r.verification_status || "—", "plain"];
+            return pill(s[0], s[1]);
+          },
+        },
+      ],
+      evidence,
+      { empty: "本次执行没有 SQL 结果证据（规则化分析可能直接基于内存计算）。" }
+    );
+
+    const claimsBlock = claims.length
+      ? dataTable(
+          [
+            { key: "claim", label: "结论" },
+            {
+              key: "evidence_ids",
+              label: "证据",
+              html: (r) => (r.evidence_ids || []).map((id) => `<span class="pill plain mono">${U.esc(id)}</span>`).join(" ") || "—",
+            },
+            {
+              key: "verified",
+              label: "校验",
+              html: (r) =>
+                r.verified
+                  ? pill("已复核", "good")
+                  : `<span title="${U.esc((r.reasons || []).join("；"))}">${pill("待复核", "bad")}</span>`,
+            },
+          ],
+          claims
+        )
+      : `<div class="muted small">本次执行没有结构化结论（规则化分析 / 模型未返回结论句）。</div>`;
+
+    return `
+      <div class="card-head">
+        <div style="min-width:0">
+          <div class="card-title mono" style="word-break:break-all">${U.esc(trace.trace_id)}</div>
+          <div class="card-sub">${U.esc(trace.user_query || "—")}</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          ${tracePill(trace.status)}
+          <button class="btn btn-sm" id="refreshTrace">刷新</button>
+        </div>
+      </div>
+
+      <div class="detail-grid" style="margin-bottom:14px">
+        <div class="detail-block"><div class="l">总耗时</div><div class="v">${U.num(trace.total_duration_ms || 0, 1)} ms</div></div>
+        <div class="detail-block"><div class="l">节点数</div><div class="v">${(trace.steps || []).length}</div></div>
+        <div class="detail-block"><div class="l">Tokens</div><div class="v">${trace.total_tokens == null ? "—" : U.num(trace.total_tokens, 0)}</div></div>
+        <div class="detail-block"><div class="l">证据校验</div><div class="v">${trace.evidence_verified == null ? "—" : `${trace.evidence_verified} / ${trace.evidence_total || 0}`}</div></div>
+        <div class="detail-block"><div class="l">任务号</div><div class="v">${trace.task_id ? `<button class="btn btn-sm btn-ghost mono" data-task-id="${U.esc(trace.task_id)}">${U.esc(trace.task_id)}</button>` : "—"}</div></div>
+        <div class="detail-block"><div class="l">开始时间</div><div class="v">${U.esc(String(trace.started_at || "—").replace("T", " "))}</div></div>
+      </div>
+
+      ${trace.error_message ? `<div class="notice" style="border-color:var(--critical);color:var(--critical)">失败原因：${U.esc(trace.error_message)}</div>` : ""}
+
+      <div class="small strong" style="margin:14px 0 8px">执行链路（瀑布图）</div>
+      <div class="small muted" style="margin-bottom:10px">节点按实际发生顺序记录；长度为该节点耗时占整条链路的比例。</div>
+      ${renderWaterfall(trace)}
+
+      <div class="divider"></div>
+      <div class="small strong" style="margin-bottom:8px">结论与证据</div>
+      ${claimsBlock}
+
+      <div class="divider"></div>
+      <div class="small strong" style="margin-bottom:8px">查询证据</div>
+      ${evidenceTable}
+      <div class="table-note">Trace 只保存输入 / 输出摘要与查询证据，不保存完整结果集或原始用户数据。</div>
+    `;
+  }
+
+  async function renderTrace() {
+    setView(loadingHtml("正在加载执行链路…"));
+    const listData = await safeGet("/api/traces?limit=40", {
+      traces: window.MOCK.traces || [],
+      summary: window.MOCK.traceSummary || {},
+    });
+    state.traces = listData.traces || [];
+    const summary = listData.summary || {};
+    if (!state.traceId && state.traces.length) state.traceId = state.traces[0].trace_id;
+    if (state.traceId && !state.traces.some((t) => t.trace_id === state.traceId)) {
+      state.traceId = state.traces.length ? state.traces[0].trace_id : null;
+    }
+
+    let detail = null;
+    if (state.traceId) {
+      try {
+        detail = await safeGet(`/api/traces/${state.traceId}`, window.mockFor(`/api/traces/${state.traceId}`));
+      } catch (e) {
+        console.warn("[trace]", e.message);
+      }
+    }
+    state.traceDetail = detail;
+
+    const list = state.traces.length
+      ? state.traces
+          .map((t) => `<button class="trace-item ${t.trace_id === state.traceId ? "active" : ""}" data-trace-id="${U.esc(t.trace_id)}">
+            <div class="trace-item-top"><span class="mono tiny">${U.esc(t.trace_id)}</span>${tracePill(t.status)}</div>
+            <div class="trace-q">${U.esc(t.user_query || "（无问题文本）")}</div>
+            <div class="trace-meta">${U.esc(String(t.created_at || "").replace("T", " ").slice(0, 16))} · ${U.num(t.total_duration_ms || 0, 0)}ms · ${t.evidence_total || 0} 条证据</div>
+          </button>`)
+          .join("")
+      : `<div class="chart-empty">还没有 Trace。发起一次问答、分析或报告后，执行链路会出现在这里。</div>`;
+
+    const failedNodes = (summary.failed_nodes || [])
+      .map((x) => `${U.esc(NODE_LABEL[x.step_name] || x.step_name)} ${x.n}`)
+      .join(" · ");
+
+    setView(`
+      <div class="page-head">
+        <div>
+          <div class="pill info"><span class="dot"></span>可审计执行</div>
+          <h1 class="page-title" style="margin-top:8px">执行 Trace</h1>
+          <p class="page-sub">把黑盒分析拆成可追溯的节点：做了什么、花了多久、在哪失败、结论绑定哪次查询。这里不展示模型隐藏思维链。</p>
+        </div>
+        <div class="page-actions"><button class="btn" id="refreshTraceList">刷新列表</button></div>
+      </div>
+
+      <div class="quality-hero">
+        <div class="stat"><div class="stat-label">Trace 总数</div><div class="stat-value">${U.num(summary.total || 0, 0)}</div><div class="stat-note">近 ${summary.window_days || 7} 天</div></div>
+        <div class="stat"><div class="stat-label">执行成功率</div><div class="stat-value">${summary.total ? U.pct(summary.success_rate) : "—"}</div><div class="stat-note">${summary.success || 0} 成功 · ${summary.failed || 0} 失败</div></div>
+        <div class="stat"><div class="stat-label">平均耗时</div><div class="stat-value">${U.num((summary.avg_duration_ms || 0) / 1000, 2)}s</div><div class="stat-note">整条链路节点耗时之和</div></div>
+        <div class="stat"><div class="stat-label">总 Tokens</div><div class="stat-value">${U.num(summary.total_tokens || 0, 0)}</div><div class="stat-note">仅 LLM 调用计入；规则分析为 0</div></div>
+      </div>
+
+      <div class="trace-layout" style="margin-top:16px">
+        <div class="card">
+          <div class="card-head"><div><div class="card-title">最近执行</div><div class="card-sub">按时间倒序</div></div>${pill(`${state.traces.length} 条`, "plain")}</div>
+          <div class="trace-list">${list}</div>
+          <div class="table-note">${failedNodes ? `失败节点分布：${failedNodes}` : "暂无失败节点记录。"}</div>
+        </div>
+        <div class="card">
+          ${detail ? renderTraceDetail(detail) : `<div class="chart-empty">选择左侧一条 Trace 查看执行链路。</div>`}
+        </div>
+      </div>
+    `);
+
+    $$("[data-trace-id]").forEach((el) =>
+      el.addEventListener("click", () => {
+        state.traceId = el.dataset.traceId;
+        renderTrace();
+      })
+    );
+    $$("[data-task-id]").forEach((el) =>
+      el.addEventListener("click", () => showTask(el.dataset.taskId))
+    );
+    const refresh = $("#refreshTrace");
+    if (refresh) refresh.addEventListener("click", renderTrace);
+    const refreshList = $("#refreshTraceList");
+    if (refreshList) refreshList.addEventListener("click", renderTrace);
+  }
+
+  /* =====================================================================
      Quality / evaluation
      ===================================================================== */
   async function renderQuality() {
     setView(loadingHtml("正在加载质量看板…"));
-    const [pm, runs, fb] = await Promise.all([
+    const [pm, runs, fb, taskData, benchmark] = await Promise.all([
       safeGet("/api/product/metrics?days=30", window.MOCK.productMetrics),
       safeGet("/api/eval/runs", window.mockFor("/api/eval/runs")),
       safeGet("/api/product/feedback?limit=20", { feedback: window.MOCK.feedback }),
+      safeGet("/api/tasks?limit=12", { tasks: window.MOCK.tasks || [] }),
+      safeGet("/api/benchmark", window.MOCK.benchmark),
     ]);
     state.productMetrics = pm;
     state.evalRuns = runs;
     state.feedback = fb.feedback || [];
+    state.tasks = taskData.tasks || [];
+    state.benchmark = benchmark;
     const comp = runs.comparison || [];
     const usage = (pm.feature_usage || []).map((x) => ({ label: x.module, value: x.tasks }));
     const daily = (pm.daily_tasks || []);
@@ -1778,6 +2237,21 @@
       { key: "avg_latency_ms", label: "平均耗时", num: true, fmt: (v) => `${U.num(v, 0)}ms` },
       { key: "total_cost_usd", label: "累计成本", num: true, fmt: (v) => `$${Number(v || 0).toFixed(4)}` },
     ], comp) : `<div class="muted small">还没有评测记录。</div>`;
+    const taskStatus = {
+      success: ["成功", "good"],
+      failed: ["失败", "bad"],
+      running: ["进行中", "warn"],
+      unsupported: ["不支持", "warn"],
+      needs_clarification: ["待补充", "warn"],
+      insufficient_data: ["数据不足", "warn"],
+    };
+    const taskTable = dataTable([
+      { key: "task_id", label: "任务号", html: (r) => `<button class="btn btn-sm btn-ghost mono" data-task-id="${U.esc(r.task_id)}">${U.esc(r.task_id)}</button>` },
+      { key: "kind", label: "类型", fmt: (v) => KIND_LABEL[v] || v },
+      { key: "status", label: "状态", html: (r) => { const s = taskStatus[r.status] || [r.status, "plain"]; return pill(s[0], s[1]); } },
+      { key: "links", label: "关联记录", html: (r) => [r.history_id ? `历史 #${r.history_id}` : "", r.report_id ? `报告 #${r.report_id}` : ""].filter(Boolean).join(" · ") || "—" },
+      { key: "created_at", label: "创建时间", fmt: (v) => String(v || "").replace("T", " ").slice(0, 19) },
+    ], state.tasks, { empty: "还没有任务记录。发起一次查询、诊断或报告后会出现在这里。" });
 
     setView(`
       <div class="page-head">
@@ -1813,6 +2287,25 @@
       </div>
 
       <div class="card" style="margin-top:16px">
+        <div class="card-head"><div><div class="card-title">分析任务与历史</div><div class="card-sub">查询、诊断、漏斗、留存、实验、报告共用统一任务号，可回溯到关联记录</div></div>${pill(`${state.tasks.length} 条`, "plain")}</div>
+        ${taskTable}
+        <div class="table-note">任务号同时写入分析历史与报告；点击任务号查看关联的历史 / 报告记录。</div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head">
+          <div><div class="card-title">Benchmark 60 与对照实验</div><div class="card-sub">6 类场景 × 10 条；期望 SQL 结果集比对；先运行，再根据数据判断优化是否有效</div></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm" id="runBenchOracle">可靠性层</button>
+            <button class="btn btn-sm" id="runBenchV1">规则 Agent</button>
+            <button class="btn btn-sm" id="runOptExp">优化对照</button>
+            <button class="btn btn-sm" id="runGuardExp">故障检出 A/B</button>
+          </div>
+        </div>
+        ${renderBenchmarkBlock()}
+      </div>
+
+      <div class="card" style="margin-top:16px">
         <div class="card-head"><div><div class="card-title">评测工作台</div><div class="card-sub">版本对比：正确率 / 延迟 / token / 成本</div></div><button class="btn btn-sm" id="refreshEval">刷新</button></div>
         <div class="tabs" style="margin-bottom:12px"><button class="tab active">版本对比</button></div>
         ${displayComp}
@@ -1845,6 +2338,144 @@
     $("#runSqlEval").addEventListener("click", () => runEval("v1"));
     $("#runProductEval").addEventListener("click", () => runEval("product"));
     $("#refreshEval").addEventListener("click", renderQuality);
+    const benchOracle = $("#runBenchOracle");
+    if (benchOracle) benchOracle.addEventListener("click", () => runBenchmark("oracle"));
+    const benchV1 = $("#runBenchV1");
+    if (benchV1) benchV1.addEventListener("click", () => runBenchmark("v1"));
+    const optExp = $("#runOptExp");
+    if (optExp) optExp.addEventListener("click", () => runExperiment("optimization"));
+    const guardExp = $("#runGuardExp");
+    if (guardExp) guardExp.addEventListener("click", () => runExperiment("guardrail"));
+    $$("[data-task-id]").forEach((btn) => btn.addEventListener("click", () => showTask(btn.dataset.taskId)));
+  }
+
+  const DIM_LABEL = {
+    requirement_understanding: "需求理解",
+    sql_correctness: "SQL 正确性",
+    factual_accuracy: "事实准确",
+    completeness: "回答完整",
+    traceability: "可追溯",
+  };
+
+  function renderBenchmarkBlock() {
+    const meta = state.benchmark || {};
+    const cats = meta.categories || [];
+    const chips = cats.length
+      ? cats.map((c) => `<span class="pill plain">${U.esc(c.name)} · ${c.count}</span>`).join(" ")
+      : "";
+    let body = `<div class="muted small" style="margin-top:10px">共 ${U.num(meta.num_cases || 60, 0)} 条。点击按钮运行；结果同时写入评测工作台。</div>`;
+
+    const r = state.benchmarkResult;
+    if (r) {
+      const dims = r.dimensions || {};
+      const dimRows = Object.entries(dims).map(([k, v]) => ({
+        name: DIM_LABEL[k] || k,
+        value: v == null ? "—" : U.pct(v),
+      }));
+      body = `
+        <div class="kv"><span class="k">${U.esc(r.label || "Benchmark")}</span><span class="v">${r.passed}/${r.num_cases} 通过 · ${U.pct(r.accuracy)}</span></div>
+        <div class="split-2" style="margin-top:12px">
+          <div>${dataTable([{ key: "name", label: "评测维度" }, { key: "value", label: "通过率" }], dimRows)}</div>
+          <div>${dataTable([
+            { key: "category", label: "场景" },
+            { key: "passed", label: "通过", num: true },
+            { key: "total", label: "总数", num: true },
+            { key: "accuracy", label: "准确率", num: true, fmt: (v) => U.pct(v) },
+          ], r.categories || [])}</div>
+        </div>
+        <div class="table-note">${U.esc(r.note || "离线评测，结果不代表真实业务提升。")}</div>`;
+    }
+
+    const exp = state.experimentResult;
+    if (exp && state.experimentType === "optimization") {
+      body = `
+        <div class="quality-hero four" style="margin-top:10px">
+          <div class="stat"><div class="stat-label">基线 Prompt（估算）</div><div class="stat-value">${U.num(exp.baseline_tokens_est, 0)}</div><div class="stat-note">tokens / ${exp.num_cases} 条</div></div>
+          <div class="stat"><div class="stat-label">压缩后</div><div class="stat-value">${U.num(exp.compressed_tokens_est, 0)}</div><div class="stat-note">节省 ${U.pct(exp.saved_pct)}</div></div>
+          <div class="stat"><div class="stat-label">Schema Cache</div><div class="stat-value">${U.pct(exp.schema_cache?.hit_rate || 0)}</div><div class="stat-note">第二轮命中，独立统计</div></div>
+          <div class="stat"><div class="stat-label">Query Cache</div><div class="stat-value">${U.pct(exp.query_cache?.hit_rate || 0)}</div><div class="stat-note">第二轮命中，未计入 token 节省</div></div>
+        </div>
+        <div class="table-note">${(exp.notes || []).map((n) => U.esc(n)).join("")}</div>`;
+    } else if (exp && state.experimentType === "guardrail") {
+      const b = exp.baseline || {};
+      const e = exp.enhanced || {};
+      const rows = ["semantic", "result", "claim", "security"].map((k) => ({
+        kind: k,
+        baseline: b[k]?.rate,
+        enhanced: e[k]?.rate,
+        total: e[k]?.total,
+      }));
+      body = `
+        <div class="kv"><span class="k">合法用例误报</span><span class="v">${exp.false_positive?.rejected || 0} / ${exp.false_positive?.valid_cases || 60}（${U.pct(exp.false_positive?.rate || 0)}）</span></div>
+        <div class="split-2" style="margin-top:12px">
+          ${dataTable([
+            { key: "kind", label: "故障类型", fmt: (v) => ({ semantic: "指标口径", result: "结果异常", claim: "结论无证据", security: "安全拦截" }[v] || v) },
+            { key: "baseline", label: "基线检出", num: true, fmt: (v) => (v == null ? "—" : U.pct(v)) },
+            { key: "enhanced", label: "增强检出", num: true, fmt: (v) => (v == null ? "—" : U.pct(v)) },
+            { key: "total", label: "样本", num: true },
+          ], rows)}
+          <div class="quality-note">${(exp.notes || []).map((n) => U.esc(n)).join("")}</div>
+        </div>`;
+    }
+
+    return `<div style="margin-top:8px">${chips}</div>${body}`;
+  }
+
+  async function runBenchmark(mode) {
+    if (!state.apiOk) return toast("原型模式无法运行 Benchmark，请启动后端");
+    toast("正在运行 Benchmark…");
+    try {
+      const r = await api(`/api/benchmark/run?mode=${mode}`, { method: "POST" });
+      state.benchmarkResult = r;
+      state.experimentResult = null;
+      toast(`${r.label || "Benchmark"}：${r.passed}/${r.num_cases} 通过`);
+      renderQuality();
+    } catch (e) {
+      toast("Benchmark 失败：" + e.message);
+    }
+  }
+
+  async function runExperiment(type) {
+    if (!state.apiOk) return toast("原型模式无法运行对照实验，请启动后端");
+    toast("正在运行对照实验…");
+    try {
+      const r = await api(`/api/experiments/${type}`, { method: "POST" });
+      state.experimentResult = r;
+      state.experimentType = type;
+      state.benchmarkResult = null;
+      toast("对照实验完成");
+      renderQuality();
+    } catch (e) {
+      toast("实验失败：" + e.message);
+    }
+  }
+
+  async function showTask(taskId) {
+    if (!state.apiOk) return toast("原型模式只展示任务号；启动后端后可查看关联的历史与报告");
+    try {
+      const t = await api(`/api/tasks/${taskId}`);
+      const h = t.history || {};
+      const r = t.report || {};
+      openModal(`
+        <div class="modal-head">
+          <div><div class="page-title" style="font-size:20px">${U.esc(t.task_id)}</div><div class="metric-key">${U.esc(KIND_LABEL[t.kind] || t.kind)} · ${U.esc(t.module)}${t.mode ? ` · ${U.esc(t.mode)}` : ""}</div></div>
+          <button class="icon-btn" data-close-modal>✕</button>
+        </div>
+        <div class="metric-detail-grid" style="margin-top:16px">
+          <div class="detail-block"><div class="l">状态</div><div class="v">${U.esc(t.status)}</div></div>
+          <div class="detail-block"><div class="l">创建时间</div><div class="v">${U.esc(t.created_at)}</div></div>
+          <div class="detail-block"><div class="l">耗时</div><div class="v">${t.duration_ms != null ? `${U.num(t.duration_ms, 1)} ms` : "—"}</div></div>
+          <div class="detail-block"><div class="l">关联历史</div><div class="v">${t.history_id ? `#${t.history_id}` : "—"}</div></div>
+          <div class="detail-block"><div class="l">关联报告</div><div class="v">${t.report_id ? `#${t.report_id}` : "—"}</div></div>
+          ${t.question ? `<div class="detail-block" style="grid-column:1/-1"><div class="l">原始问题</div><div class="v">${U.esc(t.question)}</div></div>` : ""}
+          ${t.error ? `<div class="detail-block" style="grid-column:1/-1"><div class="l">错误</div><div class="v">${U.esc(t.error)}</div></div>` : ""}
+          ${h.answer ? `<div class="detail-block" style="grid-column:1/-1"><div class="l">结论摘要</div><div class="v">${U.esc(h.answer)}</div></div>` : ""}
+          ${r.title ? `<div class="detail-block" style="grid-column:1/-1"><div class="l">报告</div><div class="v">${U.esc(r.title)}（${U.esc(r.meta?.report_no || "—")}）</div></div>` : ""}
+        </div>
+      `);
+    } catch (e) {
+      toast("读取任务失败：" + e.message);
+    }
   }
 
   async function runEval(mode) {
@@ -1881,6 +2512,7 @@
 
   async function render() {
     syncRoute();
+    closeModal();
     try {
       if (state.route === "home") await renderHome();
       else if (state.route === "ask") await renderAsk();
@@ -1890,6 +2522,7 @@
       else if (state.route === "metrics") await renderMetrics();
       else if (state.route === "data") await renderData();
       else if (state.route === "quality") await renderQuality();
+      else if (state.route === "traces") await renderTrace();
     } catch (e) {
       console.error(e);
       setView(`<div class="page-head"><div><h1 class="page-title">页面加载失败</h1></div></div>${errorHtml(e)}`);
