@@ -126,17 +126,20 @@ def read_csv_with_diagnostics(name: str) -> tuple[list[dict[str, Any]], CsvDiagn
     """读取单个 CSV，同时返回数据质量诊断。"""
     path = _resolve_csv(name)
     diag = CsvDiagnostics(name=name)
-    with path.open("r", encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
-        fieldnames = list(reader.fieldnames or [])
-        required = REQUIRED_FIELDS.get(name, ())
-        diag.missing_fields = [col for col in required if col not in fieldnames]
-        if diag.missing_fields:
-            diag.errors.append(f"缺少必需字段：{', '.join(diag.missing_fields)}")
-            return [], diag
-        rows: list[dict[str, Any]] = []
-        for row in reader:
-            rows.append({key: _coerce_value(key, value, diag) for key, value in row.items()})
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as file:
+            reader = csv.DictReader(file)
+            fieldnames = list(reader.fieldnames or [])
+            required = REQUIRED_FIELDS.get(name, ())
+            diag.missing_fields = [col for col in required if col not in fieldnames]
+            if diag.missing_fields:
+                diag.errors.append(f"缺少必需字段：{', '.join(diag.missing_fields)}")
+                return [], diag
+            rows: list[dict[str, Any]] = []
+            for row in reader:
+                rows.append({key: _coerce_value(key, value, diag) for key, value in row.items()})
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"CSV 编码不是有效 UTF-8：{name}") from exc
     diag.row_count = len(rows)
 
     key = PRIMARY_KEYS.get(name)

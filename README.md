@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/python-3.10+-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688)
 ![SQLite](https://img.shields.io/badge/DB-SQLite-003B57)
-![Tests](https://img.shields.io/badge/tests-262%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-263%20passed-brightgreen)
 ![Product](https://img.shields.io/badge/product-9%20pages%20%2F%204%20modules-0f8b8d)
 ![Eval](https://img.shields.io/badge/eval-v1%206%2F6%20%C2%B7%20benchmark%2060-6b4fbb)
 ![V2](https://img.shields.io/badge/V2-reliability%20%2F%20trace%20%2F%20cost%20%2F%20eval-0f8b8d)
@@ -124,7 +124,7 @@ flowchart LR
 
 | 类别 | 内容 |
 |---|---|
-| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、262 项测试 |
+| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、263 项测试 |
 | 🟡 Designed（设计完成，未实现） | **RBAC — Designed**、**Multi-tenancy — Designed**、**Audit logging — Designed**；三类角色与权限矩阵、假设画像、四模块信息架构 |
 | 🔴 Planned（规划） | 真实数据源连接、真实用户可用性测试、字段级权限 / 查询成本治理 / 数据库只读账号 |
 
@@ -562,7 +562,7 @@ docs/
 ├── PRODUCT_EVALUATION.md
 ├── METRICS.md
 └── interview.md
-tests/                         # 262 个测试
+tests/                         # 263 个测试
 main.py                        # uvicorn 入口（端口 8020）
 ```
 
@@ -572,7 +572,7 @@ main.py                        # uvicorn 入口（端口 8020）
 
 ```bash
 pytest -q
-# 262 passed
+# 263 passed
 ```
 
 覆盖：

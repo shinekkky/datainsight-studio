@@ -430,7 +430,8 @@ def _validate_report_evidence(
         claims.append(
             validator.new_claim(
                 anomaly.get("evidence") or "主要驱动维度",
-                evidence_ids=[driver_detail_ev.evidence_id],
+                # 文本里既有总变化额，也有各驱动维度金额；两处证据都需要绑定。
+                evidence_ids=[driver_detail_ev.evidence_id, driver_ev.evidence_id],
                 metric=metric,
                 observed_value=float(driver.get("change") or 0),
                 time_range=time_range,
@@ -472,6 +473,7 @@ def _validate_report_evidence(
                 evidence_ids=[shop_ev.evidence_id],
                 metric="gmv",
                 observed_value=pareto,
+                allowed_text_numbers=[20.0],
             )
         )
 

@@ -6,7 +6,7 @@
 ## 1. 审计基线
 
 - 基线测试：120 passed（改造前）。
-- 当前测试：262 passed（含新增 SQL 安全、指标语义、Evidence、A/B、Task/Trace/Telemetry、Data Loader 用例）。
+- 当前测试：263 passed（含新增 SQL 安全、指标语义、Evidence、A/B、Task/Trace/Telemetry、Data Loader 用例）。
 - 改造原则：保留现有架构与 API 主契约；修复真实缺陷；新增能力必须接入真实调用链；不以删除测试或放宽断言换取通过。
 
 ## 2. P0 修复

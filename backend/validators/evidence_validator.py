@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ _MAX_SERIALIZED_NUMBERS = 500
 class Evidence:
     evidence_id: str
     query: str = ""
+    query_hash: str = ""
     result_summary: str = ""
     observed_value: float | None = None
     baseline_value: float | None = None
@@ -60,6 +62,7 @@ class Evidence:
         return {
             "evidence_id": self.evidence_id,
             "query": self.query,
+            "query_hash": self.query_hash,
             "result_summary": self.result_summary,
             "observed_value": self.observed_value,
             "baseline_value": self.baseline_value,
@@ -84,6 +87,7 @@ class Evidence:
         return cls(
             evidence_id=str(data.get("evidence_id") or ""),
             query=str(data.get("query") or ""),
+            query_hash=str(data.get("query_hash") or ""),
             result_summary=str(data.get("result_summary") or ""),
             observed_value=_optional_float(data.get("observed_value")),
             baseline_value=_optional_float(data.get("baseline_value")),
@@ -111,7 +115,10 @@ class Claim:
     dimensions: list[str] = field(default_factory=list)
     filters: dict[str, Any] = field(default_factory=dict)
     assertion_type: str = "fact"  # fact | recommendation
+    # 定义性数字（如「前 20% 商家」的 20），允许出现在文本中但不参与证据匹配。
+    allowed_text_numbers: list[float] = field(default_factory=list)
     verified: bool = False  # 兼容字段，等于 claim_verified
+    evidence_linked: bool = False  # 绑定证据是否真实存在（不等同于建议被证明）
     evidence_matched: bool = False
     calculation_verified: bool | None = None
     claim_verified: bool = False
@@ -131,7 +138,9 @@ class Claim:
             "dimensions": self.dimensions,
             "filters": self.filters,
             "assertion_type": self.assertion_type,
+            "allowed_text_numbers": self.allowed_text_numbers,
             "verified": self.verified,
+            "evidence_linked": self.evidence_linked,
             "evidence_matched": self.evidence_matched,
             "calculation_verified": self.calculation_verified,
             "claim_verified": self.claim_verified,
@@ -177,6 +186,7 @@ class EvidenceStore:
         evidence = Evidence(
             evidence_id=eid,
             query=query,
+            query_hash=hashlib.sha256((query or "").encode("utf-8")).hexdigest()[:16],
             result_summary=result_summary or (f"返回 {len(rows or [])} 行" if rows else ""),
             observed_value=observed_value,
             baseline_value=baseline_value,
@@ -389,6 +399,59 @@ def _matches_evidence_fields(
     return False
 
 
+def _unexplained_text_numbers(
+    text: str,
+    *,
+    observed: float,
+    baseline: float | None,
+    computed_pct: float | None,
+    evidence_numbers: list[float],
+) -> list[float]:
+    """找出文本中无法由 observed/baseline/证据/系统计算解释的显著数字。
+
+    这不是完整语义解析，而是防止「observed=880、文本写 999」被误判为 verified。
+    日期/版本号先移除；比率允许百分数/小数互换。
+    """
+    numeric_text = _DATE_LIKE.sub(" ", text or "")
+    # 逐 token 判断显著性：金额/大数/带小数/百分数/货币；避免 case id "-01"
+    # 因为同一句里出现小数就被当成业务数值。
+    numbers: list[float] = []
+    for match in _NUMBER.finditer(numeric_text):
+        raw = match.group(0)
+        try:
+            value = float(raw.replace(",", ""))
+        except ValueError:
+            continue
+        if not math.isfinite(value):
+            continue
+        tail = numeric_text[match.end(): match.end() + 2]
+        head = numeric_text[max(0, match.start() - 1): match.start()]
+        if abs(value) >= 100 or "." in raw or "%" in tail or "¥" in head:
+            numbers.append(value)
+    allowed = list(evidence_numbers)
+    allowed.append(observed)
+    if baseline is not None:
+        allowed.append(baseline)
+        allowed.append(observed - baseline)
+        allowed.append(abs(observed - baseline))
+    if computed_pct is not None:
+        allowed.append(computed_pct)
+        allowed.append(abs(computed_pct))
+    unexplained: list[float] = []
+    for number in numbers:
+        if any(_close(number, v, rel_tol=1e-3, abs_tol=0.5) for v in allowed):
+            continue
+        # 比率类百分数/小数互换
+        if any(
+            _close(number, v / 100.0, rel_tol=1e-3, abs_tol=0.5)
+            or _close(number, v * 100.0, rel_tol=1e-3, abs_tol=0.5)
+            for v in allowed
+        ):
+            continue
+        unexplained.append(number)
+    return unexplained
+
+
 def _evidence_values(evidence: Evidence) -> list[float]:
     values = list(evidence.numbers)
     if evidence.observed_value is not None:
@@ -460,6 +523,7 @@ class EvidenceValidator:
         dimensions: list[str] | None = None,
         filters: dict[str, Any] | None = None,
         assertion_type: str = "fact",
+        allowed_text_numbers: list[float] | None = None,
     ) -> Claim:
         self._claim_seq += 1
         return Claim(
@@ -474,6 +538,7 @@ class EvidenceValidator:
             dimensions=list(dimensions or []),
             filters=dict(filters or {}),
             assertion_type=assertion_type,
+            allowed_text_numbers=list(allowed_text_numbers or []),
         )
 
     def verify_claim(self, claim: Claim) -> Claim:
@@ -481,6 +546,7 @@ class EvidenceValidator:
         # 人工备注如需保留应存在单独字段，不与自动校验结果混在一起。
         reasons: list[str] = []
         claim.evidence_matched = False
+        claim.evidence_linked = False
         claim.calculation_verified = None
         claim.claim_verified = False
         claim.status = "needs_review"
@@ -494,6 +560,7 @@ class EvidenceValidator:
                 reasons.append("行动建议未绑定数据依据")
             if missing_ids:
                 reasons.append(f"引用了不存在的证据：{', '.join(missing_ids)}")
+            claim.evidence_linked = bool(claim.evidence_ids) and not missing_ids
             claim.reasons = reasons
             if not reasons:
                 claim.status = "recommendation_supported"
@@ -507,6 +574,7 @@ class EvidenceValidator:
 
         evidence_objs = [self.store.get(eid) for eid in claim.evidence_ids]
         evidence_objs = [e for e in evidence_objs if e is not None]
+        claim.evidence_linked = bool(claim.evidence_ids) and not missing
 
         # 上下文校验（5.2）：claim 声明上下文时，evidence 必须有对应信息。
         context_ok = True
@@ -619,6 +687,25 @@ class EvidenceValidator:
                 if not _close(user_computed, system_computed, rel_tol=0.01, abs_tol=0.001):
                     reasons.append("claim 提供的计算式与系统按 observed/baseline 计算的结果不一致")
                     claim.calculation_verified = False
+
+        # 文本中的数字必须能由证据/observed/baseline/系统计算解释。
+        # 否则会出现「observed=880，文本写 999」却 verified 的漏洞。
+        if claim.observed_value is not None:
+            evidence_numbers = [v for ev in evidence_objs for v in _evidence_values(ev)]
+            computed_pct = None
+            if claim.baseline_value not in (None, 0):
+                computed_pct = (
+                    (claim.observed_value - claim.baseline_value) / claim.baseline_value
+                ) * 100
+            unexplained = _unexplained_text_numbers(
+                claim.text,
+                observed=claim.observed_value,
+                baseline=claim.baseline_value,
+                computed_pct=computed_pct,
+                evidence_numbers=evidence_numbers + list(claim.allowed_text_numbers),
+            )
+            if unexplained:
+                reasons.append(f"结论文本中的数值无法由证据解释：{unexplained[:3]}")
 
         claim.reasons = reasons
         claim.claim_verified = (

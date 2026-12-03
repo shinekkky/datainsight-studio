@@ -55,3 +55,10 @@ def test_required_fields_and_duplicate_keys(monkeypatch, tmp_path: Path) -> None
     )
     with pytest.raises(ValueError):
         data_loader.read_csv("orders.csv")
+
+
+def test_invalid_encoding_raises_clear_error(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(data_loader, "DATA_DIR", tmp_path.resolve())
+    (tmp_path / "bad.csv").write_bytes(b"name\n\xff\xfe\n")
+    with pytest.raises(ValueError, match="UTF-8"):
+        data_loader.read_csv("bad.csv")

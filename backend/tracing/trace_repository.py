@@ -80,6 +80,7 @@ def _ensure_tables(conn) -> None:
             step_id             INTEGER,
             evidence_type       TEXT,
             source_query        TEXT,
+            query_hash          TEXT,
             result_summary      TEXT,
             observed_value      REAL,
             baseline_value      REAL,
@@ -101,6 +102,7 @@ def _ensure_tables(conn) -> None:
     }
     for column, ddl in (
         ("metric", "TEXT"),
+        ("query_hash", "TEXT"),
         ("time_range_json", "TEXT"),
         ("dimensions_json", "TEXT"),
         ("filters_json", "TEXT"),
@@ -253,11 +255,11 @@ def save_trace(
                 f"""
                 INSERT INTO {_EVIDENCE}
                     (evidence_id, trace_id, step_id, evidence_type, source_query,
-                     result_summary, observed_value, baseline_value, metric,
+                     query_hash, result_summary, observed_value, baseline_value, metric,
                      time_range_json, dimensions_json, filters_json,
                      field_values_json, numbers_json,
                      verification_status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item.get("evidence_id"),
@@ -265,6 +267,7 @@ def save_trace(
                     step_id,
                     item.get("evidence_type") or "sql_result",
                     item.get("query"),
+                    item.get("query_hash"),
                     item.get("result_summary"),
                     item.get("observed_value"),
                     item.get("baseline_value"),
