@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import math
-import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from backend.database.connection import get_connection
-from backend.validators.sql_validator import validate_sql
+from backend.validators.sql_validator import analyze_sql_references, validate_sql
 
 """SQL 只读执行入口（所有 Agent / 分析模块共用）。
 
@@ -17,33 +16,34 @@ from backend.validators.sql_validator import validate_sql
 1. **前置诊断**：validators.sql_validator 做语法 / 范围 / 指标口径检查，
    产出结构化 issue，供 Agent 回喂模型修正。
 2. **执行层兜底**：真实执行时给 SQLite 连接安装 authorizer，按 SQLite 实际
-   编译出的访问计划限制动作——只允许 SELECT / READ / FUNCTION / RECURSIVE，
-   拒绝一切写入、DDL、ATTACH、PRAGMA；只允许读取授权表（内置表 + 上传表），
-   直接读取 sqlite_master / _meta_tables 一律拒绝。
+   编译出的访问计划限制动作——只允许 SELECT / READ / RECURSIVE，
+   拒绝一切写入、DDL、ATTACH、PRAGMA；只允许读取授权表（内置表 + 上传表）
+   和 SQL 中显式声明的 CTE；函数按白名单放行。
 
 正则可以被注释、标识符引用、逗号连接等写法绕过，authorizer 不会：它看到的
-是 SQLite 真正要访问的表和列。
+是 SQLite 真正要访问的表和列。CTE 名不再依赖正则提取，而是用 EXPLAIN
+阶段 authorizer 收集到的真实 READ 目标减去真实表集合来识别。
 
 资源上限：max_rows 防止超大结果进入 Agent 上下文，progress_handler 中断超时查询。
 """
 
-# 资源上限：防止 LLM 生成的查询拖垮进程、全量结果撑爆上下文。
+# 资源上限
 DEFAULT_MAX_ROWS = 200
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_ALLOWED_ROWS = 100_000
 MAX_TIMEOUT_SECONDS = 300.0
-_PROGRESS_EVERY_N_OPS = 10_000  # 每执行这么多条 SQLite VM 指令检查一次超时
+_PROGRESS_EVERY_N_OPS = 10_000
 
 # authorizer 只放行这些动作；其余（INSERT/UPDATE/DELETE/DDL/PRAGMA/ATTACH…）全部拒绝。
+# 注意：SQLITE_FUNCTION 不在此集合中——函数调用走单独的白名单检查。
 _ALLOWED_ACTIONS = frozenset(
     {
         sqlite3.SQLITE_SELECT,
         sqlite3.SQLITE_READ,
-        sqlite3.SQLITE_FUNCTION,
         sqlite3.SQLITE_RECURSIVE,
     }
 )
-# 直接访问这些系统表会泄露 schema 或绕过表授权；视图展开时也不会读取它们。
+# 直接访问这些系统表会泄露 schema 或绕过表授权。
 _FORBIDDEN_TABLES = frozenset(
     {
         "sqlite_master",
@@ -52,6 +52,29 @@ _FORBIDDEN_TABLES = frozenset(
         "sqlite_temp_schema",
         "sqlite_sequence",
         "_meta_tables",
+    }
+)
+# 函数白名单：只允许无副作用的只读标量/聚合函数。
+# SQLite 内建函数通过 SQLITE_FUNCTION 回调，arg2 为函数名（小写）。
+_ALLOWED_FUNCTIONS = frozenset(
+    {
+        # 聚合
+        "sum", "count", "avg", "min", "max", "total", "group_concat",
+        # 数学
+        "abs", "round", "ceil", "floor", "sqrt", "pow", "power", "log", "ln",
+        "exp", "mod", "sign", "trunc", "pi",
+        # 字符串
+        "length", "lower", "upper", "substr", "substring", "trim", "ltrim",
+        "rtrim", "replace", "instr", "coalesce", "ifnull", "nullif", "concat",
+        # 类型转换
+        "cast", "typeof", "quote",
+        # 日期/时间
+        "date", "time", "datetime", "julianday", "strftime", "unixepoch",
+        # 条件
+        "iif", "case", "in",
+        # 窗口
+        "row_number", "rank", "dense_rank", "lag", "lead", "first_value",
+        "last_value", "ntile", "cume_dist", "percent_rank", "nvl",
     }
 )
 
@@ -88,11 +111,18 @@ def _validated_limits(max_rows: int, timeout_seconds: float) -> tuple[int, float
     return max_rows, timeout
 
 
-def _allowed_table_names(conn: sqlite3.Connection) -> set[str]:
-    """当前连接可读的用户表 / 视图（排除 SQLite 内部表与上传元信息表）。"""
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
-    ).fetchall()
+def _allowed_table_names(conn: sqlite3.Connection) -> set[str] | None:
+    """当前连接可读的用户表 / 视图。
+
+    返回 None 表示无法读取表清单（数据库不可用）。
+    调用方必须按 fail-closed 策略处理 None。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
     allowed: set[str] = set()
     for row in rows:
         name = str(row[0])
@@ -103,32 +133,42 @@ def _allowed_table_names(conn: sqlite3.Connection) -> set[str]:
     return allowed
 
 
-_CTE_NAME = re.compile(
-    r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,)\s*([A-Za-z_][\w$]*)"
-    r"(?:\s*\([^)]*\))?\s+AS\s*\(",
-    re.IGNORECASE,
-)
+def _identify_cte_names(
+    references: dict[str, Any] | None, allowed: set[str]
+) -> set[str]:
+    """从 EXPLAIN authorizer 收集的 READ 目标中识别 CTE 名。
 
-
-def _cte_names(sql: str) -> set[str]:
-    """CTE 名不是真实表，但递归 CTE 执行时 authorizer 会以 READ 动作访问它。
-
-    只放行 SQL 中显式声明的 CTE 名，不等于放行任意临时表。
+    CTE 不是真实表，但递归 CTE 执行时 authorizer 会以 READ 动作访问它。
+    用 EXPLAIN 阶段收集的 READ 表减去真实表集合，差集就是 CTE 名。
+    这比正则提取可靠：它来自 SQLite 自身的解析结果。
     """
-    return {m.group(1).lower() for m in _CTE_NAME.finditer(sql)}
+    if not references:
+        return set()
+    ref_tables = {t.lower() for t in references.get("tables", [])}
+    # READ 目标中不在真实表集合内的 = CTE（或子查询别名，SQLite 以 READ 报告）
+    return ref_tables - allowed
 
 
-def _readonly_authorizer(allowed_tables: set[str], cte_names: set[str] | None = None):
+def _readonly_authorizer(
+    allowed_tables: set[str], cte_names: set[str]
+):
     """构造只读 authorizer：SQLite 执行前的最后一道强制约束。
 
-    返回 SQLITE_OK 表示允许，SQLITE_DENY 表示拒绝。视图展开时 source 参数
-    是视图名，底层表也必须位于授权清单内；CTE 名由 SQL 文本显式声明后放行。
+    - 非 SELECT/READ/RECURSIVE 动作全部拒绝；
+    - READ 必须命中授权表或 CTE 名，且不得是内部系统表；
+    - 函数按白名单放行，未登记函数一律拒绝；
+    - 不允许跨数据库访问（dbname 必须是 main）。
     """
-    readable = set(allowed_tables) | set(cte_names or ())
+    readable = set(allowed_tables) | set(cte_names)
 
     def authorizer(
         action: int, arg1: str | None, arg2: str | None, dbname: str | None, source: str | None
     ) -> int:
+        if action == sqlite3.SQLITE_FUNCTION:
+            func = (arg2 or "").lower()
+            if func not in _ALLOWED_FUNCTIONS:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
         if action not in _ALLOWED_ACTIONS:
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_READ:
@@ -157,17 +197,34 @@ def run_query(
 
     - max_rows：最多取回这么多行，超出则截断并置 truncated=True
     - timeout_seconds：通过 progress_handler 中断长查询，抛 QueryTimeoutError
+
+    超时只覆盖 SQL 执行阶段（conn.execute + fetchmany），不覆盖前置校验。
+    调用方如需控制整体耗时，应在外层设置自己的超时。
     """
     max_rows, timeout_seconds = _validated_limits(max_rows, timeout_seconds)
     conn = get_connection()
     try:
+        # ---- 前置诊断（不含业务语义，执行器底座用）----
         report = validate_sql(sql, conn=conn, strict_business=False)
         if not report.passed:
             raise UnsafeQueryError(report.error_message())
 
+        # ---- fail-closed：无法确认表清单时拒绝执行 ----
         allowed = _allowed_table_names(conn)
-        conn.set_authorizer(_readonly_authorizer(allowed, _cte_names(sql)))
+        if allowed is None:
+            raise UnsafeQueryError("无法读取数据库表清单，按 fail-closed 策略拒绝执行")
 
+        # ---- 用 EXPLAIN authorizer 收集的真实引用识别 CTE 名 ----
+        references = analyze_sql_references(sql, conn=conn)
+        if references is None:
+            # EXPLAIN 失败说明 SQL 有结构性问题；validate_sql 通常已拦截，
+            # 但如果走到这里，fail-closed。
+            raise UnsafeQueryError("无法解析 SQL 引用，拒绝执行")
+        cte_names = _identify_cte_names(references, allowed)
+
+        conn.set_authorizer(_readonly_authorizer(allowed, cte_names))
+
+        # ---- SQL 执行阶段（超时只覆盖这一段）----
         start = time.perf_counter()
         timed_out = False
 
@@ -215,7 +272,11 @@ def execute_query(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]
 
 
 def get_schema() -> list[dict[str, Any]]:
-    """返回 daily_metrics 表的列信息，供前端展示 / LLM 了解可查字段。"""
+    """返回 daily_metrics 表的列信息，供前端展示 / LLM 了解可查字段。
+
+    这是系统内部元数据读取，使用独立连接、不走用户 SQL 的 authorizer。
+    用户提交的 SQL 不允许执行 PRAGMA（由 authorizer 拦截）。
+    """
     conn = get_connection()
     try:
         rows = conn.execute("PRAGMA table_info(daily_metrics)").fetchall()

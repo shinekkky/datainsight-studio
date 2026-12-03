@@ -87,6 +87,7 @@ def _ensure_tables(conn) -> None:
             time_range_json     TEXT,
             dimensions_json     TEXT,
             filters_json        TEXT,
+            field_values_json   TEXT,
             numbers_json        TEXT,
             verification_status TEXT,
             created_at          TEXT NOT NULL,
@@ -103,6 +104,7 @@ def _ensure_tables(conn) -> None:
         ("time_range_json", "TEXT"),
         ("dimensions_json", "TEXT"),
         ("filters_json", "TEXT"),
+        ("field_values_json", "TEXT"),
         ("numbers_json", "TEXT"),
     ):
         if column not in evidence_columns:
@@ -252,9 +254,10 @@ def save_trace(
                 INSERT INTO {_EVIDENCE}
                     (evidence_id, trace_id, step_id, evidence_type, source_query,
                      result_summary, observed_value, baseline_value, metric,
-                     time_range_json, dimensions_json, filters_json, numbers_json,
+                     time_range_json, dimensions_json, filters_json,
+                     field_values_json, numbers_json,
                      verification_status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item.get("evidence_id"),
@@ -271,6 +274,7 @@ def save_trace(
                     else None,
                     json.dumps(item.get("dimensions") or [], ensure_ascii=False),
                     json.dumps(item.get("filters") or {}, ensure_ascii=False),
+                    json.dumps(item.get("field_values") or {}, ensure_ascii=False),
                     json.dumps(item.get("numbers") or [], ensure_ascii=False),
                     verification,
                     _now(),
@@ -295,6 +299,7 @@ def _evidence_row(row) -> dict[str, Any]:
         ("time_range_json", "time_range", None),
         ("dimensions_json", "dimensions", []),
         ("filters_json", "filters", {}),
+        ("field_values_json", "field_values", {}),
         ("numbers_json", "numbers", []),
     ):
         raw = item.pop(column, None)

@@ -6,7 +6,7 @@
 ## 1. 审计基线
 
 - 基线测试：120 passed（改造前）。
-- 当前测试：229 passed（含新增 SQL 安全、指标语义、Evidence、A/B、Task/Trace/Telemetry、Data Loader 用例）。
+- 当前测试：262 passed（含新增 SQL 安全、指标语义、Evidence、A/B、Task/Trace/Telemetry、Data Loader 用例）。
 - 改造原则：保留现有架构与 API 主契约；修复真实缺陷；新增能力必须接入真实调用链；不以删除测试或放宽断言换取通过。
 
 ## 2. P0 修复
@@ -25,7 +25,7 @@
 
 - `metric_bindings.py` 不再匹配 SQL 文本或 `SELECT ... AS` 别名，而是用
   `EXPLAIN + authorizer` 收集 SQLite **实际读取的表和列**。
-- 比率指标检查分子/分母；未登记指标返回 `unknown`，不强行通过。
+- 比率指标检查分子/分母字段与公式方向（必须包含除法，分子在前）；预计算列缺少来源元数据时返回 `unknown`，不强行通过。
 - 一个 question 同时包含多个指标时逐个校验，避免只检查第一个。
 
 ### 2.3 结果校验
@@ -38,6 +38,8 @@
 
 - 以 `experiment_assignments` 的全部随机分流用户为样本，`LEFT JOIN` 成功支付订单。
 - 未下单用户 GMV / 订单数为 0，留在分母中；SRM 使用完整样本。
+- 订单限定在实验窗口内；退款从 GMV 扣除，取消订单排除；额外 variant 不会被静默丢弃。
+- alpha/置信水平从实验配置读取；使用 Welch t 检验；小样本（每组 <30）或退化样本不给出 ship 结论。
 - 缺少分流表时返回 `insufficient_data`，不伪造完整样本。
 - 当前演示数据主指标提升不显著，决策为 `hold`；这是统计结论，不是功能失败。
 

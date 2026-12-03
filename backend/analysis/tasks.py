@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 from datetime import datetime, timedelta
 from typing import Any
@@ -137,34 +138,32 @@ def finish_task(
     duration_ms: float | None = None,
     conn=None,
 ) -> bool:
-    """把任务置为最终状态。
+    """把任务置为最终状态（原子条件更新，防止并发竞态）。
 
     规则：
-    - task_id 必须真实存在，否则返回 False（不静默写入孤儿状态）；
+    - task_id 必须真实存在，否则返回 False；
     - 只允许合法终态；
-    - 已经是终态的任务不会被重复 finish 覆盖（防止异常路径把成功改成失败）；
+    - 已经是终态的任务不会被重复 finish 覆盖（原子 WHERE status='running'）；
     - conn 由调用方传入时复用同一事务，不在这里 commit / close。
     """
     if status not in TERMINAL_STATUSES:
         raise ValueError(f"非法的任务终态：{status}")
+    # 校验 duration_ms（6.6）
+    if duration_ms is not None:
+        duration_ms = float(duration_ms)
+        if not math.isfinite(duration_ms) or duration_ms < 0:
+            raise ValueError("duration_ms 必须是非负有限数值")
     owned = conn is None
     if owned:
         conn = get_connection()
     try:
         _ensure_table(conn)
-        row = conn.execute(
-            f"SELECT status FROM {_TABLE} WHERE task_id = ?", (task_id,)
-        ).fetchone()
-        if row is None:
-            return False
-        current = str(row["status"] if hasattr(row, "keys") else row[0])
-        if current in TERMINAL_STATUSES:
-            return False
-        conn.execute(
+        # 原子条件更新：只更新 running 状态的任务，防止并发覆盖（6.1）
+        cur = conn.execute(
             f"""
             UPDATE {_TABLE}
                SET status = ?, result_json = ?, error = ?, duration_ms = ?, finished_at = ?
-             WHERE task_id = ?
+             WHERE task_id = ? AND status NOT IN ({_terminal_placeholders()})
             """,
             (
                 status,
@@ -173,14 +172,20 @@ def finish_task(
                 duration_ms,
                 datetime.now().isoformat(timespec="seconds"),
                 task_id,
-            ),
+            )
+            + tuple(TERMINAL_STATUSES),
         )
         if owned:
             conn.commit()
-        return True
+        return cur.rowcount > 0
     finally:
         if owned:
             conn.close()
+
+
+def _terminal_placeholders() -> str:
+    """生成终态占位符列表，用于 NOT IN 子句。"""
+    return ",".join("?" for _ in TERMINAL_STATUSES)
 
 
 def attach_history(task_id: str, history_id: int) -> None:
@@ -197,6 +202,13 @@ def attach_trace(task_id: str, trace_id: str) -> None:
 
 
 def _attach(task_id: str, column: str, value: Any, *, conn=None) -> None:
+    """关联 task_id 与 history/report/trace。
+
+    保护策略（6.3）：
+    - 同一个 ID 重复绑定：允许幂等；
+    - 不同 ID 再次绑定：拒绝（防止覆盖）；
+    - task 不存在：拒绝。
+    """
     if column not in {"history_id", "report_id", "trace_id"}:
         raise ValueError(f"不支持的关联字段：{column}")
     owned = conn is None
@@ -204,11 +216,20 @@ def _attach(task_id: str, column: str, value: Any, *, conn=None) -> None:
         conn = get_connection()
     try:
         _ensure_table(conn)
-        cur = conn.execute(
+        row = conn.execute(
+            f"SELECT {column} FROM {_TABLE} WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"任务 {task_id} 不存在，无法关联 {column}")
+        current = row[0] if not hasattr(row, "keys") else row[column]
+        if current is not None and current != value:
+            raise ValueError(
+                f"任务 {task_id} 已关联 {column}={current}，"
+                f"不能覆盖为 {value}（如需更换请走独立修正逻辑）"
+            )
+        conn.execute(
             f"UPDATE {_TABLE} SET {column} = ? WHERE task_id = ?", (value, task_id)
         )
-        if cur.rowcount == 0:
-            raise ValueError(f"任务 {task_id} 不存在，无法关联 {column}")
         if owned:
             conn.commit()
     finally:
@@ -219,7 +240,7 @@ def _attach(task_id: str, column: str, value: Any, *, conn=None) -> None:
 def reap_stale_tasks(max_running_minutes: int = 30) -> int:
     """把长期停留在 running 的任务标记为 timeout，避免永久 running。
 
-    典型场景：进程崩溃、请求被客户端中断、异常路径漏掉 finish_task。
+    超时回收会计算从创建到现在的耗时并写入 duration_ms（6.2）。
     默认 30 分钟；分析任务正常远小于这个时长。
     """
     if max_running_minutes < 1:
@@ -227,29 +248,53 @@ def reap_stale_tasks(max_running_minutes: int = 30) -> int:
     cutoff = (datetime.now() - timedelta(minutes=max_running_minutes)).isoformat(
         timespec="seconds"
     )
+    now = datetime.now().isoformat(timespec="seconds")
     conn = get_connection()
     try:
         _ensure_table(conn)
-        cur = conn.execute(
-            f"""
-            UPDATE {_TABLE}
-               SET status = 'timeout',
-                   error = COALESCE(error, '任务超过运行时限未结束，已自动标记为 timeout'),
-                   finished_at = ?
-             WHERE status = 'running' AND created_at < ?
-            """,
-            (datetime.now().isoformat(timespec="seconds"), cutoff),
-        )
+        # 先查出要回收的任务，计算 duration_ms
+        stale = conn.execute(
+            f"SELECT task_id, created_at FROM {_TABLE} WHERE status = 'running' AND created_at < ?",
+            (cutoff,),
+        ).fetchall()
+        for row in stale:
+            task_id = row["task_id"]
+            created = row["created_at"]
+            try:
+                created_dt = datetime.fromisoformat(created)
+                duration = (datetime.now() - created_dt).total_seconds() * 1000
+            except (ValueError, TypeError):
+                duration = None
+            conn.execute(
+                f"""
+                UPDATE {_TABLE}
+                   SET status = 'timeout',
+                       error = COALESCE(error, '任务超过运行时限未结束，已自动标记为 timeout'),
+                       finished_at = ?,
+                       duration_ms = ?
+                 WHERE task_id = ? AND status = 'running'
+                """,
+                (now, duration, task_id),
+            )
         conn.commit()
-        return int(cur.rowcount)
+        return len(stale)
     finally:
         conn.close()
 
 
 def _row_to_dict(row) -> dict[str, Any]:
     item = dict(row)
-    item["params"] = json.loads(item.pop("params_json")) if item.get("params_json") else None
-    item["result"] = json.loads(item.pop("result_json")) if item.get("result_json") else None
+    # JSON 损坏时不应让整个列表查询失败（6.6）
+    params_raw = item.pop("params_json", None)
+    try:
+        item["params"] = json.loads(params_raw) if params_raw else None
+    except (json.JSONDecodeError, TypeError):
+        item["params"] = None
+    result_raw = item.pop("result_json", None)
+    try:
+        item["result"] = json.loads(result_raw) if result_raw else None
+    except (json.JSONDecodeError, TypeError):
+        item["result"] = None
     return item
 
 
@@ -266,6 +311,8 @@ def get_task(task_id: str) -> dict[str, Any] | None:
 
 
 def list_tasks(limit: int = 50, kind: str | None = None) -> list[dict[str, Any]]:
+    # limit 校验（6.5）
+    limit = max(1, min(500, int(limit)))
     # 列表接口顺带回收长期 running 的任务，避免 UI 永远显示「运行中」。
     reap_stale_tasks()
     conn = get_connection()

@@ -69,6 +69,7 @@ app = FastAPI(
 class EventIn(BaseModel):
     event: str
     session_id: str | None = None
+    task_id: str | None = None
     module: str | None = None
     page: str | None = None
     status: str | None = None
@@ -140,14 +141,20 @@ def _task_status(result: dict) -> str:
     return str(raw)
 
 
-def _record_agent_telemetry(result: dict, kind: str, module: str) -> None:
-    """从 Agent 的结构化结果中补齐 SQL 各阶段埋点（成功与失败都记）。"""
+def _record_agent_telemetry(
+    result: dict, kind: str, module: str, task_id: str | None = None
+) -> None:
+    """从 Agent 的结构化结果中补齐 SQL 各阶段埋点（成功与失败都记）。
+
+    事件带 task_id，便于按任务去重和统计，而不是用事件数量冒充任务数量。
+    """
     if result.get("sql"):
-        _event("sql_generated", module=module, meta={"kind": kind})
+        _event("sql_generated", task_id=task_id, module=module, meta={"kind": kind})
     elif kind == "sql_query" and result.get("status") in ("failed", "unsupported"):
         # 没有生成 SQL 的请求必须单独计入生成失败，不能混进「执行失败」。
         _event(
             "sql_generation_failed",
+            task_id=task_id,
             module=module,
             status="failed",
             meta={"kind": kind, "error": result.get("error")},
@@ -160,6 +167,7 @@ def _record_agent_telemetry(result: dict, kind: str, module: str) -> None:
         passed = bool(item.get("passed"))
         _event(
             "sql_validation_passed" if passed else "sql_validation_failed",
+            task_id=task_id,
             module=module,
             status="success" if passed else "failed",
             meta={"kind": kind, "metric": item.get("metric")},
@@ -171,6 +179,7 @@ def _record_agent_telemetry(result: dict, kind: str, module: str) -> None:
         if not item.get("passed", True):
             _event(
                 "result_validation_failed",
+                task_id=task_id,
                 module=module,
                 status="failed",
                 meta={
@@ -263,6 +272,7 @@ def _persist_trace(result: dict, task_id: str, kind: str, module: str) -> None:
         result["trace_persist_error"] = str(exc)
         _event(
             "trace_persist_failed",
+            task_id=task_id,
             module=module,
             status="failed",
             meta={"kind": kind, "error": str(exc)},
@@ -294,6 +304,7 @@ def _run_tracked(
     )
     _event(
         "task_started",
+        task_id=task_id,
         module=module,
         meta={"kind": kind, "task_id": task_id, "mode": mode},
     )
@@ -325,12 +336,14 @@ def _run_tracked(
             trace_persist_error = str(trace_exc)
             _event(
                 "trace_persist_failed",
+                task_id=task_id,
                 module=module,
                 status="failed",
                 meta={"kind": kind, "error": trace_persist_error},
             )
         _event(
             "task_failed",
+            task_id=task_id,
             module=module,
             status="failed",
             duration_ms=duration,
@@ -391,7 +404,7 @@ def _run_tracked(
     )
     if history_id:
         analysis_tasks.attach_history(task_id, history_id)
-    _record_agent_telemetry(result, kind, module)
+    _record_agent_telemetry(result, kind, module, task_id)
     finished = analysis_tasks.finish_task(
         task_id, status, result=_task_summary(result), duration_ms=duration_ms
     )
@@ -399,6 +412,7 @@ def _run_tracked(
     # 只有 success 记 completed，其余终态统一记 failed，避免成功率虚高。
     _event(
         "task_completed" if status == "success" else "task_failed",
+        task_id=task_id,
         module=module,
         status=status,
         duration_ms=duration_ms,
@@ -429,9 +443,11 @@ def _record_sql_event(mode: str, question: str, result: dict, latency_ms: float)
     # SQL 校验被拦截 / 根本没有 SQL = 没有执行，不能计入「SQL 执行失败」。
     if blocked or not result.get("sql"):
         return
+    task_id = result.get("task_id")
     executed_ok = not result.get("error")
     _event(
         "sql_executed",
+        task_id=task_id,
         module="ask",
         status="success" if executed_ok else "failed",
         duration_ms=round(latency_ms, 1),
@@ -440,6 +456,7 @@ def _record_sql_event(mode: str, question: str, result: dict, latency_ms: float)
     if not executed_ok:
         _event(
             "sql_execution_failed",
+            task_id=task_id,
             module="ask",
             status="failed",
             duration_ms=round(latency_ms, 1),
@@ -830,6 +847,7 @@ def report_generate(
         raise
     _event(
         "report_generated",
+        task_id=result.get("task_id"),
         module="report",
         status="success" if result.get("generation_status") == "complete" else "failed",
         meta={

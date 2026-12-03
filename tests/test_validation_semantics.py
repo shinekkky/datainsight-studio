@@ -236,3 +236,73 @@ def test_window_does_not_silently_overlap_when_data_is_short() -> None:
 
     with pytest.raises(ValueError):
         _window(["2026-09-14"], "2026-09-14", 3, 5)
+
+
+# ---- 3.7 反向 CTR：分子分母方向反了不应通过（当前只检查字段存在） ----
+
+def test_reverse_ctr_is_mismatch() -> None:
+    """反向 CTR（分母/分子颠倒）应被识别为 mismatch。"""
+    report = validate_sql(
+        "SELECT SUM(impressions) * 1.0 / SUM(clicks) AS ctr FROM daily_metrics",
+        metric_key="ctr",
+    )
+    assert report.semantic_status == "mismatch"
+    assert report.passed is False
+    assert any("方向" in i.message for i in report.errors)
+
+
+def test_ctr_without_division_is_mismatch() -> None:
+    """只列出 SUM(clicks) 和 SUM(impressions) 但没有除法，不应 verified。"""
+    report = validate_sql(
+        "SELECT SUM(clicks) AS clicks, SUM(impressions) AS impressions FROM daily_metrics",
+        metric_key="ctr",
+    )
+    assert report.semantic_status == "mismatch"
+    assert any("除法" in i.message for i in report.errors)
+
+
+# ---- 3.8 预计算列来源不可信 → unknown ----
+
+def test_precomputed_column_without_metadata_is_unknown() -> None:
+    """上传表里的 ctr 列不能无条件 verified（缺少来源元数据）。"""
+    from backend.database.upload import ingest_csv
+    from backend.tools.sql_executor import execute_query
+
+    info = ingest_csv("precomputed_test.csv", b"ctr,gmv\n0.05,1000\n")
+    # 直接读 ctr 列 → 不应 verified
+    report = validate_sql(
+        f'SELECT ctr FROM "{info["table_name"]}"',
+        metric_key="ctr",
+    )
+    assert report.semantic_status == "unknown"
+
+
+# ---- 3.5 unknown 向下游传递 ----
+
+def test_unknown_status_does_not_block_execution_but_marks_unverified() -> None:
+    """unknown 指标的 SQL 可以执行（passed=True），但 semantic_status=unknown。"""
+    report = validate_sql(
+        "SELECT SUM(gmv) FROM daily_metrics",
+        metric_key="not_registered",
+    )
+    assert report.passed is True  # 可执行
+    assert report.semantic_status == "unknown"  # 但指标未验证
+    # issue 是 warning 不是 error
+    assert any(i.code == "metric_unverified" and i.severity == "warning" for i in report.issues)
+
+
+# ---- 4.6 额外 variant 不应被静默丢弃 ----
+
+def test_extra_experiment_variant_is_rejected(monkeypatch) -> None:
+    """存在 control/treatment 之外的 variant 时，拒绝用两组口径分析。"""
+    import backend.agents.business_ops as ops
+
+    rows = [
+        {"grp": "control", "user_id": "u1", "gmv": 100, "orders": 1},
+        {"grp": "treatment", "user_id": "u2", "gmv": 100, "orders": 1},
+        {"grp": "holdout", "user_id": "u3", "gmv": 100, "orders": 1},
+    ]
+    monkeypatch.setattr(ops, "_experiment_assignment_rows", lambda: (rows, "experiment_assignments"))
+    result = BusinessOpsAgent().analyze_experiment()
+    assert result["status"] == "unsupported"
+    assert "holdout" in result["answer"]

@@ -9,6 +9,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 from statistics import mean, stdev
 from typing import Any
 
+from backend.experiments.metric_analysis import compare_means
 from backend.tools.sql_executor import run_query
 
 """经营分析 Agent：把「数据查出来」升级成「把数据分析清楚」。
@@ -616,6 +617,19 @@ class BusinessOpsAgent:
                     "无法进行无偏的 A/B 分析。"
                 ),
             }
+        variants = {r["grp"] for r in rows}
+        unsupported_variants = variants - {"control", "treatment"}
+        if unsupported_variants:
+            # 多 variant 实验不能用两组的 50/50 SRM 口径分析；拒绝静默丢弃样本。
+            return {
+                "type": "ab_experiment",
+                "status": "unsupported",
+                "assignment_source": assignment_source,
+                "answer": (
+                    f"实验包含未支持的 variant：{', '.join(sorted(unsupported_variants))}。"
+                    "当前分析仅支持 control/treatment 两组，请扩展实验配置后再分析。"
+                ),
+            }
         groups: dict[str, list[dict[str, Any]]] = {"control": [], "treatment": []}
         for r in rows:
             if r["grp"] in groups:
@@ -634,15 +648,65 @@ class BusinessOpsAgent:
         no_order_users = sum(1 for r in groups["control"] + groups["treatment"] if not r["orders"])
         config = _experiment_config()
 
+        # 统一从配置读取 alpha 和置信水平（4.2），不再硬编码 0.05/1.96/0.84。
+        alpha = config["alpha"]
+        confidence_level = 1 - alpha
+        z_crit = _norm_ppf(1 - alpha / 2)
+        z_power = _norm_ppf(0.8)
+
         # 主指标：人均 GMV（分母 = 全部随机分流用户，含未下单用户）
         se = math.sqrt(control["std_gmv"] ** 2 / n1 + treatment["std_gmv"] ** 2 / n2)
         diff = treatment["avg_gmv"] - control["avg_gmv"]
-        z = diff / se if se else 0.0
-        p = 2 * (1 - _norm_cdf(abs(z)))
-        significant = p < 0.05
-        lift_rel = diff / control["avg_gmv"] if control["avg_gmv"] else 0.0
-        ci_low = diff - 1.96 * se
-        ci_high = diff + 1.96 * se
+
+        # 样本充分性：两组都至少 30 人，且组内方差非零。
+        # 小样本或退化样本不直接给 ship 结论（4.5 / 4.6）。
+        sample_adequate = n1 >= 30 and n2 >= 30
+        degenerate = se == 0 and diff != 0
+
+        control_values = [float(r["gmv"]) for r in groups["control"]]
+        treatment_values = [float(r["gmv"]) for r in groups["treatment"]]
+
+        if se == 0:
+            # 退化处理（4.5）：组内无方差。
+            z = 0.0 if diff == 0 else float("inf")
+            p = 1.0 if diff == 0 else 0.0
+            significant = p < alpha and not degenerate
+            ci_low = ci_high = diff
+            method = "退化样本（组内方差为 0），不使用常规显著性结论"
+        elif len(control_values) >= 2 and len(treatment_values) >= 2:
+            # 复用项目现有 Welch t 检验（4.3），不再手写正态近似。
+            comparison = compare_means(
+                control_values,
+                treatment_values,
+                alpha=alpha,
+                metric="avg_gmv",
+                confidence_level=confidence_level,
+            )
+            p = comparison.p_value
+            significant = comparison.significant
+            ci_low = comparison.ci_low
+            ci_high = comparison.ci_high
+            method = comparison.method
+            z = diff / se if se else 0.0
+        else:
+            return {
+                "type": "ab_experiment",
+                "status": "insufficient_data",
+                "assignment_source": assignment_source,
+                "answer": "每组有效样本少于 2 人，无法进行统计检验。",
+            }
+
+        # 基线为 0 时相对变化不可计算（4.4），返回 None 而非 0
+        if control["avg_gmv"] != 0:
+            lift_rel = diff / control["avg_gmv"]
+            ci_low_rel = ci_low / control["avg_gmv"] if ci_low is not None else None
+            ci_high_rel = ci_high / control["avg_gmv"] if ci_high is not None else None
+            mde_rel = (z_crit + z_power) * se / control["avg_gmv"]
+        else:
+            lift_rel = None
+            ci_low_rel = None
+            ci_high_rel = None
+            mde_rel = None
 
         # 护栏指标：人均订单数、客单价（仅对下单用户的用户级 AOV）
         guardrails = [
@@ -659,8 +723,15 @@ class BusinessOpsAgent:
             ),
         ]
         srm = _srm(n1, n2)
-        mde_rel = (1.96 + 0.84) * se / control["avg_gmv"] if control["avg_gmv"] else 0.0
-        decision = _experiment_decision(significant, lift_rel, guardrails, srm)
+        decision = _experiment_decision(
+            significant,
+            lift_rel,
+            guardrails,
+            srm,
+            alpha,
+            sample_adequate=sample_adequate,
+            degenerate=degenerate,
+        )
 
         return {
             "type": "ab_experiment",
@@ -705,25 +776,32 @@ class BusinessOpsAgent:
             },
             "lift": {"absolute": diff, "relative": lift_rel},
             "confidence_interval": {
-                "level": 0.95,
+                "level": confidence_level,
                 "low": ci_low,
                 "high": ci_high,
-                "low_relative": ci_low / control["avg_gmv"] if control["avg_gmv"] else 0.0,
-                "high_relative": ci_high / control["avg_gmv"] if control["avg_gmv"] else 0.0,
+                "low_relative": ci_low_rel,
+                "high_relative": ci_high_rel,
                 "excludes_zero": ci_low > 0 or ci_high < 0,
             },
             "statistical_test": {
-                "method": "z-test（Welch t-test 大样本近似）",
+                "method": method,
                 "z": z,
                 "p_value": p,
                 "significant": significant,
-                "alpha": 0.05,
+                "alpha": alpha,
+                "sample_adequate": sample_adequate,
+                "degenerate": degenerate,
             },
             "power": {
-                "alpha": 0.05,
+                "alpha": alpha,
                 "power": 0.8,
                 "mde_relative": mde_rel,
-                "note": f"按当前样本量与方差，80% 把握能检测到约 {mde_rel * 100:.1f}% 的相对变化。",
+                "note": (
+                    f"按当前样本量与方差，80% 把握能检测到约 "
+                    f"{mde_rel * 100:.1f}% 的相对变化。"
+                    if mde_rel is not None
+                    else "基线为 0，MDE 相对值不可计算。"
+                ),
             },
             "srm": srm,
             "guardrails": guardrails,
@@ -734,7 +812,7 @@ class BusinessOpsAgent:
             ),
             "answer": _experiment_answer(
                 control["avg_gmv"], treatment["avg_gmv"], lift_rel, p,
-                significant, decision, srm, no_order_users,
+                significant, decision, srm, no_order_users, alpha,
             ),
         }
 
@@ -745,21 +823,34 @@ _EXPERIMENT_ID = "exp_checkout_uplift_2026_09"
 def _experiment_assignment_rows() -> tuple[list[dict[str, Any]], str]:
     """按完整随机分流样本取实验数据。
 
-    关键：以 experiment_assignments 为左表，LEFT JOIN 成功支付订单。
-    没有订单的用户仍然保留一行（gmv=0, orders=0），否则未转化用户会被
-    从实验分母中删掉，产生「只统计有成交用户」的选择偏差。
+    关键口径（4.6）：
+    - 以 experiment_assignments 为左表，LEFT JOIN 订单，未下单用户保留一行；
+    - 订单必须落在实验窗口 [start_date, end_date] 内；
+    - 只统计 pay_status='success' 且 order_status != 'cancelled' 的订单；
+    - GMV 扣除 refund_amount，净额不低于 0。
     """
+    config = _experiment_config()
     sql = (
         "SELECT a.variant AS grp, a.user_id AS user_id, "
-        "COALESCE(SUM(CASE WHEN o.pay_status = 'success' THEN o.total_amount ELSE 0 END), 0) AS gmv, "
-        "COALESCE(SUM(CASE WHEN o.pay_status = 'success' THEN 1 ELSE 0 END), 0) AS orders "
+        "COALESCE(SUM(CASE WHEN o.pay_status = 'success' AND o.order_status != 'cancelled' "
+        "THEN MAX(o.total_amount - COALESCE(o.refund_amount, 0), 0) ELSE 0 END), 0) AS gmv, "
+        "COALESCE(SUM(CASE WHEN o.pay_status = 'success' AND o.order_status != 'cancelled' "
+        "THEN 1 ELSE 0 END), 0) AS orders "
         "FROM experiment_assignments a "
         "LEFT JOIN orders o ON o.user_id = a.user_id "
+        "AND o.order_date >= ? AND o.order_date <= ? "
         "WHERE a.experiment_id = ? "
         "GROUP BY a.variant, a.user_id"
     )
     try:
-        return _analysis_query(sql, (_EXPERIMENT_ID,), label="A/B 实验"), "experiment_assignments"
+        return (
+            _analysis_query(
+                sql,
+                (config["start_date"], config["end_date"], _EXPERIMENT_ID),
+                label="A/B 实验",
+            ),
+            "experiment_assignments",
+        )
     except sqlite3.OperationalError:
         # 没有随机分流表时不能伪造用户级样本；明确标记数据不足。
         return [], "unavailable"
@@ -834,6 +925,36 @@ def _tier_segments(
 def _norm_cdf(z: float) -> float:
     """标准正态分布 CDF（用 erf 实现，零依赖）。"""
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+def _norm_ppf(p: float) -> float:
+    """标准正态分布分位数函数（反 CDF），用有理近似实现。
+
+    用于从 alpha 推导临界值，而不是硬编码 1.96。
+    精度 < 1e-4，足够统计应用。
+    """
+    if p <= 0:
+        return -float("inf")
+    if p >= 1:
+        return float("inf")
+    # Acklam 算法有理近似
+    a = (-39.6968302866538, 220.946098424521, -275.928510446969, 138.357751867269, -30.6647980661472, 2.50662827745924)
+    b = (-54.4760987982241, 161.585836858041, -155.698979859887, 66.8013118877197, -13.2806815528857)
+    c = (-7.78489400243029e-3, -0.322396458041136, -2.40075827716184, -2.54973253934734, 4.37466414146497, 2.93816398269878)
+    d = (7.78469570904146e-3, 0.32246712907004, 2.445134137143, 3.754408661928)
+    p_low = 0.02425
+    p_high = 1 - p_low
+    if p < p_low:
+        q = math.sqrt(-2 * math.log(p))
+        x = (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1)
+    elif p <= p_high:
+        q = p - 0.5
+        r = q * q
+        x = (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q / (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1)
+    else:
+        q = math.sqrt(-2 * math.log(1 - p))
+        x = -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1)
+    return x
 
 
 def _validate_window(current_days: int, baseline_days: int) -> tuple[int, int]:
@@ -1182,9 +1303,13 @@ def _srm(n1: int, n2: int) -> dict[str, Any]:
 
 def _experiment_decision(
     significant: bool,
-    lift_rel: float,
+    lift_rel: float | None,
     guardrails: list[dict[str, Any]],
     srm: dict[str, Any],
+    alpha: float = 0.05,
+    *,
+    sample_adequate: bool = True,
+    degenerate: bool = False,
 ) -> dict[str, Any]:
     """把统计结果翻译成产品/业务能执行的建议。"""
     failures = [g["label"] for g in guardrails if not g["pass"]]
@@ -1196,26 +1321,43 @@ def _experiment_decision(
             "rationale": [f"SRM p 值 {srm['p_value']:.4f} < 0.001"],
             "next_steps": ["检查分流 SDK / 实验配置", "核对曝光与下单埋点是否漏报", "修复后重跑实验"],
         }
+    if degenerate:
+        return {
+            "status": "hold",
+            "label": "样本退化，继续观测",
+            "summary": "组内方差为 0 但组间均值不同，属于退化样本，不能据此给出上线结论。",
+            "rationale": ["组内无方差，常规显著性检验不适用"],
+            "next_steps": ["检查数据采集是否存在常量列", "扩大样本后重跑", "人工复核实验设计"],
+        }
+    if not sample_adequate:
+        return {
+            "status": "hold",
+            "label": "样本不足，继续观测",
+            "summary": "每组样本量不足 30 人，统计检验不稳定，不支持全量决策。",
+            "rationale": [f"每组至少需要 30 人，当前样本偏小"],
+            "next_steps": ["延长实验周期或扩大样本", "复核分流与埋点", "样本充足后重跑分析"],
+        }
     if not significant:
+        lift_text = f"{lift_rel * 100:+.1f}%" if lift_rel is not None else "不可计算"
         return {
             "status": "hold",
             "label": "继续观测",
             "summary": "主指标差异不显著，当前样本不足以支持全量决策。",
-            "rationale": [f"主指标提升 {lift_rel * 100:+.1f}%，p ≥ 0.05"],
+            "rationale": [f"主指标提升 {lift_text}，p ≥ {alpha}"],
             "next_steps": ["延长实验周期或扩大样本", "复核指标口径与异常值", "评估是否值得继续投入"],
         }
-    if lift_rel > 0 and not failures:
+    if lift_rel is not None and lift_rel > 0 and not failures:
         return {
             "status": "ship",
             "label": "建议全量",
             "summary": "主指标显著提升，且护栏指标未出现负向回退。",
             "rationale": [
-                f"主指标提升 {lift_rel * 100:+.1f}%，p < 0.05",
+                f"主指标提升 {lift_rel * 100:+.1f}%，p < {alpha}",
                 "分流比例正常，护栏指标通过",
             ],
             "next_steps": ["灰度放量并监控护栏", "固化实验结论到指标知识库", "纳入下一轮经营复盘"],
         }
-    if lift_rel > 0 and failures:
+    if lift_rel is not None and lift_rel > 0 and failures:
         return {
             "status": "canary",
             "label": "建议灰度观察",
@@ -1223,11 +1365,12 @@ def _experiment_decision(
             "rationale": [f"主指标提升 {lift_rel * 100:+.1f}%", f"护栏异常：{'、'.join(failures)}"],
             "next_steps": ["小流量灰度并设置止损线", "定位护栏回退原因", "确认可接受后再放量"],
         }
+    lift_text = f"{lift_rel * 100:+.1f}%" if lift_rel is not None else "不可计算"
     return {
         "status": "stop",
         "label": "建议停止",
         "summary": "主指标显著下降，不建议继续推广该方案。",
-        "rationale": [f"主指标变化 {lift_rel * 100:+.1f}%，p < 0.05"],
+        "rationale": [f"主指标变化 {lift_text}，p < {alpha}"],
         "next_steps": ["回滚实验方案", "复盘假设与实验设计", "提出下一版优化假设"],
     }
 
@@ -1235,20 +1378,25 @@ def _experiment_decision(
 def _experiment_answer(
     control_gmv: float,
     treatment_gmv: float,
-    lift_rel: float,
+    lift_rel: float | None,
     p: float,
     significant: bool,
     decision: dict[str, Any],
     srm: dict[str, Any],
     no_order_users: int = 0,
+    alpha: float = 0.05,
 ) -> str:
+    if lift_rel is not None:
+        lift_text = f"变化 {lift_rel * 100:+.1f}%。"
+    else:
+        lift_text = "相对变化不可计算（基线为 0）。"
     base = (
         f"按完整随机分流样本（含 {no_order_users} 位未下单用户）计算，"
         f"实验组人均 GMV ¥{treatment_gmv:,.2f}，对照组 ¥{control_gmv:,.2f}，"
-        f"变化 {lift_rel * 100:+.1f}%。"
+        f"{lift_text}"
     )
     if significant:
-        base += f"差异显著（p={p:.4f} < 0.05）。"
+        base += f"差异显著（p={p:.4f} < {alpha}）。"
     else:
         base += f"差异不显著（p={p:.4f}），暂不能下结论。"
     if not srm["pass"]:

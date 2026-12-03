@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -28,6 +29,7 @@ def _ensure_tables(conn) -> None:
         CREATE TABLE IF NOT EXISTS {_EVENTS} (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id  TEXT,
+            task_id     TEXT,
             event       TEXT NOT NULL,
             module      TEXT,
             page        TEXT,
@@ -37,6 +39,20 @@ def _ensure_tables(conn) -> None:
             created_at  TEXT NOT NULL
         )
         """
+    )
+    # 兼容已存在的开发库：补 task_id 列
+    event_columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({_EVENTS})")}
+    if "task_id" not in event_columns:
+        conn.execute(f"ALTER TABLE {_EVENTS} ADD COLUMN task_id TEXT")
+    # 索引（7.7）
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{_EVENTS}_created ON {_EVENTS}(created_at DESC)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{_EVENTS}_event_time ON {_EVENTS}(event, created_at DESC)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{_EVENTS}_task ON {_EVENTS}(task_id)"
     )
     conn.execute(
         f"""
@@ -55,7 +71,10 @@ def _ensure_tables(conn) -> None:
 
 
 def record_event(entry: dict[str, Any]) -> int:
-    """写入一条产品事件。event 必填；duration_ms 会被限制为非负。"""
+    """写入一条产品事件。event 必填；duration_ms 会被限制为非负。
+
+    支持 task_id 字段，使事件可以关联到具体任务并去重（7.1）。
+    """
     event = (entry.get("event") or "").strip()
     if not event:
         raise ValueError("event 不能为空")
@@ -65,17 +84,19 @@ def record_event(entry: dict[str, Any]) -> int:
         if not math.isfinite(duration):
             raise ValueError("duration_ms 必须是有限数值")
         duration = max(0.0, duration)
+    task_id = entry.get("task_id")
     conn = get_connection()
     try:
         _ensure_tables(conn)
         cur = conn.execute(
             f"""
             INSERT INTO {_EVENTS}
-                (session_id, event, module, page, status, duration_ms, meta_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (session_id, task_id, event, module, page, status, duration_ms, meta_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry.get("session_id"),
+                task_id,
                 event,
                 entry.get("module"),
                 entry.get("page"),
@@ -92,17 +113,35 @@ def record_event(entry: dict[str, Any]) -> int:
 
 
 def record_feedback(entry: dict[str, Any]) -> int:
-    """写入一条反馈。rating 为 1-5，helpful 为 0/1。"""
+    """写入一条反馈。rating 必须是整数 1-5（拒绝 bool）；helpful 只允许 bool/0/1（7.3）。"""
     target_type = (entry.get("target_type") or "answer").strip()
     rating = entry.get("rating")
     if rating is not None:
-        rating = int(rating)
+        # 拒绝 bool 作为 rating（True→1 会绕过校验）
+        if isinstance(rating, bool):
+            raise ValueError("rating 不能是布尔值")
+        try:
+            rating = int(rating)
+        except (ValueError, TypeError):
+            raise ValueError("rating 必须是整数")
         if not 1 <= rating <= 5:
             raise ValueError("rating 必须在 1-5 之间")
     helpful = entry.get("helpful")
     if helpful is not None:
-        helpful = 1 if bool(helpful) else 0
-    if rating is None and helpful is None and not entry.get("comment"):
+        # 字符串 "false" 不应变成 True
+        if isinstance(helpful, str):
+            if helpful.lower() in ("true", "1"):
+                helpful = 1
+            elif helpful.lower() in ("false", "0"):
+                helpful = 0
+            else:
+                raise ValueError("helpful 必须是布尔值或 0/1")
+        else:
+            helpful = 1 if bool(helpful) else 0
+    comment = entry.get("comment")
+    if comment is not None:
+        comment = str(comment).strip()
+    if rating is None and helpful is None and not comment:
         raise ValueError("反馈至少需要 rating、helpful 或 comment 之一")
     conn = get_connection()
     try:
@@ -119,7 +158,7 @@ def record_feedback(entry: dict[str, Any]) -> int:
                 entry.get("target_id"),
                 rating,
                 helpful,
-                entry.get("comment"),
+                comment if comment else None,
                 datetime.now().isoformat(timespec="seconds"),
             ),
         )
@@ -166,16 +205,37 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
     def count(event: str) -> int:
         return sum(1 for e in events if e["event"] == event)
 
-    started = count("task_started")
-    completed = count("task_completed")
-    failed = count("task_failed")
+    def task_count(event: str) -> int:
+        """按 task_id 去重统计任务数（7.1）。
+
+        有 task_id 的事件按唯一 task_id 计；旧事件没有 task_id 时每个计 1，
+        避免历史数据被丢弃，同时防止同一任务重复上报被重复计数。
+        """
+        ids: set[str] = set()
+        legacy = 0
+        for e in events:
+            if e["event"] != event:
+                continue
+            tid = e.get("task_id")
+            if tid:
+                ids.add(str(tid))
+            else:
+                legacy += 1
+        return len(ids) + legacy
+
+    started = task_count("task_started")
+    completed = task_count("task_completed")
+    failed = task_count("task_failed")
     finished = completed + failed
-    # 分母取「发起数」与「有结束状态的任务数」的较大值：
-    # 埋点可能漏掉 task_started（例如旧版本页面或手工测试），
-    # 若只用 started 作分母，完成率会超过 100%，反而不可信。
-    denominator = max(started, finished, completed)
-    # 无样本时必须返回 null，不能把「没有数据」伪装成 0%。
-    completion_rate = min(1.0, completed / denominator) if denominator else None
+    # 完成率口径（7.2）：不再用 max() 掩盖数据不一致。
+    # success_rate = 成功 / 已开始且已进入终态的任务数
+    # 如果 started=0（无 started 事件），退回 completed / finished。
+    if finished > 0:
+        completion_rate = completed / finished
+    elif started > 0:
+        completion_rate = None  # 有 started 但没有终态 → 未完成
+    else:
+        completion_rate = None
     unfinished = max(0, started - finished)
     durations = [
         float(e["duration_ms"])
@@ -230,13 +290,17 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
         else None
     )
 
-    # Token / 成本从实际模型调用落库的 agent_traces 聚合，而不是再记一份。
+    # Token / 成本从实际模型调用落库的 agent_traces 聚合（7.5）。
+    # 不静默吞异常：区分「无数据」「表不存在」「查询失败」。
     token_stats: dict[str, Any] = {
         "traces": 0,
-        "total_tokens": 0,
+        "token_traces": 0,
+        "total_tokens": None,
         "total_cost": None,
         "avg_tokens": None,
         "has_data": False,
+        "available": True,
+        "warning": None,
     }
     try:
         conn = get_connection()
@@ -257,13 +321,19 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
                     "total_tokens": tokens if token_traces else None,
                     "total_cost": round(float(row["cost"]), 6) if row["cost"] is not None else None,
                     "avg_tokens": round(tokens / token_traces, 1) if token_traces else None,
-                    # 只有确实记录了 token 的 trace 才声称有 token 数据。
                     "has_data": token_traces > 0,
+                    "available": True,
+                    "warning": None,
                 }
         finally:
             conn.close()
-    except Exception:  # noqa: BLE001 - Trace 表尚未创建时不影响产品指标
-        pass
+    except sqlite3.OperationalError as e:
+        # 表不存在或字段不匹配
+        token_stats["available"] = False
+        token_stats["warning"] = f"Token 统计不可用：{e}"
+    except Exception as e:  # noqa: BLE001
+        token_stats["available"] = False
+        token_stats["warning"] = f"Token 统计查询失败：{e}"
 
     # 每日任务量
     daily: dict[str, dict[str, int]] = {}
@@ -284,10 +354,14 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
         {
             "target_type": k,
             "count": len(v),
-            "avg_rating": round(
-                sum(x["rating"] for x in v if x.get("rating") is not None)
-                / max(1, sum(1 for x in v if x.get("rating") is not None)),
-                2,
+            "avg_rating": (
+                round(
+                    sum(x["rating"] for x in v if x.get("rating") is not None)
+                    / sum(1 for x in v if x.get("rating") is not None),
+                    2,
+                )
+                if any(x.get("rating") is not None for x in v)
+                else None  # 无评分样本返回 None（7.4）
             ),
         }
         for k, v in by_target.items()
@@ -306,15 +380,15 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
             "failed": failed,
             "finished": finished,
             "unfinished": unfinished,
-            "denominator": denominator,
+            "denominator": finished,  # 完成率分母 = 已进入终态的任务数
         },
         "avg_task_duration_ms": _round(avg_duration_ms, 1),
         "request_total": started,
-        "data_completeness": _round(finished / started, 4) if started else None,
+        "data_completeness": _round(min(1.0, finished / started), 4) if started else None,
         "sample_size": {
             "events": len(events),
             "feedback": len(feedback),
-            "tasks": denominator,
+            "tasks": finished,
         },
         "sql_generated": sql_generated,
         "sql_generation_failed": sql_generation_failed,

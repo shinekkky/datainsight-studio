@@ -154,7 +154,7 @@
 **任务完成率**
 
 - 公式：`completed / max(started, finished)`
-- 口径注意：分母取较大值，防止埋点漏报导致 > 100%。
+- 口径注意：完成率 = 成功任务数 / 已进入终态的任务数；不再用 `max()` 掩盖 started/completed 不一致。
 
 **SQL 执行成功率**
 

@@ -30,7 +30,7 @@
 | 字符串字面量 / 注释 | 先掩码再分析，避免把 `'DELETE'` 误判成写操作 |
 
 **前置校验不是唯一防线。** 真正执行时 `sql_executor.run_query` 会给 SQLite
-连接安装 authorizer，只放行 `SELECT / READ / FUNCTION / RECURSIVE`，拒绝
+连接安装 authorizer，只放行 `SELECT / READ / RECURSIVE`（函数走白名单），拒绝
 写入、DDL、ATTACH、PRAGMA 与内部系统表；表读取还必须在授权清单内。
 正则可以被注释、方括号标识符、逗号连接等写法绕过，authorizer 看到的是
 SQLite 实际编译出的访问路径。
@@ -57,7 +57,7 @@ CTR   → 实际读取 clicks 与 impressions
 ```
 
 关键在于匹配对象是 **SQLite 实际编译出的读取表 + 读取列**（通过临时
-authorizer + `EXPLAIN` 收集），不是 SQL 文本，也不是 `SELECT ... AS gmv`
+authorizer + `EXPLAIN` 收集），不是 SQL 文本，也不是 `SELECT ... AS gmv`。字段依赖通过后，还会做受控公式校验：比率指标必须包含除法，且分子在前、分母在后；预计算列缺少来源元数据时返回 `unknown`。
 的别名。因此 `SELECT SUM(revenue) AS gmv FROM ec_orders` 会被判为口径不符；
 `SELECT SUM(gmv) AS x FROM daily_metrics` 则通过。
 
@@ -105,10 +105,13 @@ Claim（文本、指标、观测/基线、计算式、时间范围、维度、�
 1. claim 必须绑定至少一个证据，引用的证据必须存在；
 2. 指标 / 时间范围 / 维度 / 过滤条件必须一致（双方都有值时）；
 3. observed 与 baseline 分别与证据比对；
-4. 变化百分比必须能用计算式复现，方向必须一致；
-5. 计算式限制长度、AST 节点数、括号深度、数值大小与乘方指数，
+4. 系统按 observed/baseline 复算变化，方向必须一致；不信任 LLM 提供的常量 calculation；
+5. claim 声明指标/时间/维度/过滤时，evidence 必须有对应上下文，否则不通过；
+6. observed 与 baseline 必须来自同一条证据，不允许跨证据拼接；
+7. 计算式限制长度、AST 节点数、括号深度、数值大小与乘方指数，
    拒绝 NaN / Infinity / 除零；
-6. 多个证据都含相同数字时标记「无法唯一绑定」，不随意绑定。
+8. 多个证据都含相同数字时标记「无法唯一绑定」，不随意绑定；
+9. Evidence 保留字段名→数值映射，强验证按字段匹配而不是全局数字搜索。
 
 **自然语言启发式抽取只作为兜底**：它命中数字后 `evidence_matched=true`，
 但 `verified` 恒为 0、状态恒为 `needs_review`，不能当作结论准确率。

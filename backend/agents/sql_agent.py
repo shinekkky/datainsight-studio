@@ -256,9 +256,16 @@ class SqlAgent:
         )
         reliability["evidence"] = evidence_report
         reliability["evidence_items"] = store.to_dict()
+        # unknown 指标口径必须向下游传递（3.5）：可执行，但不能声称已验证。
+        semantic_unknown = reliability.get("sql_validation", {}).get("semantic_status") == "unknown"
         if status != "ok":
             reliability["overall"] = "not_applicable"
-        elif truncated or evidence_report.get("unverified") or not result_validation["passed"]:
+        elif (
+            truncated
+            or evidence_report.get("unverified")
+            or not result_validation["passed"]
+            or semantic_unknown
+        ):
             reliability["overall"] = "needs_review"
         else:
             reliability["overall"] = "trusted"

@@ -183,6 +183,30 @@ def extract_tables(sql: str, masked: str | None = None) -> list[str]:
     return names
 
 
+def _count_placeholders(masked_sql: str) -> int:
+    """统计 SQLite 所有合法参数占位符：? / ?NNN / :name / @name / $name。
+
+    不能用简单 count("?")——它会把 :name 中的 ? 或字符串内的 ? 误算，
+    也会漏掉命名占位符。EXPLAIN 需要正确的槽位数才能执行。
+    """
+    # 掩码后字符串字面量已被替换为空格，所以 ? 只出现在 SQL 结构中。
+    # 按出现顺序统计，不重复计数命名占位符（SQLite 中同名 :name 只占一个槽位）。
+    pattern = re.compile(r"\?(\d+)?|[:@$][A-Za-z_][\w$]*")
+    names: set[str] = set()
+    count = 0
+    for m in pattern.finditer(masked_sql):
+        token = m.group(0)
+        if token.startswith("?"):
+            # ?NNN 和 ? 都各占一个槽位（即使 ?NNN 重复也不合并）
+            count += 1
+        else:
+            # :name / @name / $name：同名只占一个槽位
+            if token not in names:
+                names.add(token)
+                count += 1
+    return count
+
+
 def analyze_sql_references(
     sql: str, conn: sqlite3.Connection | None = None
 ) -> dict[str, Any] | None:
@@ -192,14 +216,14 @@ def analyze_sql_references(
     CTE、视图、JOIN、子查询、逗号连接、各种引号标识符都由 SQLite 处理，
     不依赖正则猜测。SQL 非法或表不存在时返回 None，调用方标记为 unknown。
     """
-    owned = False
-    target = conn
-    if target is None:
-        try:
-            target = get_connection()
-            owned = True
-        except Exception:  # noqa: BLE001 - 数据库不可用时退回正则
-            return None
+    # 始终使用独立连接做 EXPLAIN，避免修改调用方连接上已安装的 authorizer。
+    # analyze_sql_references 是纯只读分析，不能有清除外部安全状态的副作用。
+    # conn 参数保留仅为接口兼容；真正的分析连接独立创建并关闭。
+    try:
+        target = get_connection()
+        owned = True
+    except Exception:  # noqa: BLE001 - 数据库不可用时无法分析
+        return None
 
     refs: dict[str, Any] = {"tables": set(), "columns": set(), "functions": set()}
 
@@ -215,11 +239,15 @@ def analyze_sql_references(
             refs["functions"].add(str(arg2))
         return sqlite3.SQLITE_OK
 
-    masked = mask_sql(sql)
-    placeholder_count = masked.count("?")
+    # SQLite 支持多种参数占位符：? / ?NNN / :name / @name / $name。
+    # EXPLAIN 只需要编译 SQL，不需要真实参数值；把占位符替换为 NULL 可以
+    # 避免「命名参数 + 位置参数混合绑定」的问题，也不会改变访问计划结构。
+    analysis_sql = re.sub(
+        r"\?\d*|[:@$][A-Za-z_][\w$]*", "NULL", sql
+    )
     try:
         target.set_authorizer(authorizer)
-        target.execute("EXPLAIN " + sql, tuple(None for _ in range(placeholder_count)))
+        target.execute("EXPLAIN " + analysis_sql)
         return {
             "tables": sorted(refs["tables"]),
             "columns": sorted(refs["columns"]),
@@ -234,13 +262,18 @@ def analyze_sql_references(
 
 
 def _available_tables(conn: sqlite3.Connection | None) -> set[str] | None:
-    """返回数据库里真实存在的表/视图；无法连接时返回 None（跳过表授权检查）。"""
+    """返回数据库里真实存在的表/视图。
+
+    返回 None 表示无法读取表清单。validate_sql 在 strict_business=False（执行器底座）
+    路径中使用此结果做表授权检查；当返回 None 时，执行器 sql_executor.run_query
+    会按 fail-closed 策略拒绝执行，不会默认放行。
+    """
     owned = False
     if conn is None:
         try:
             conn = get_connection()
             owned = True
-        except Exception:  # noqa: BLE001 - 数据库不可用时退回其余两层校验
+        except Exception:  # noqa: BLE001 - 数据库不可用时无法检查
             return None
     try:
         rows = conn.execute(
@@ -316,6 +349,15 @@ def validate_sql(
 
     cte_names = {m.group(1).lower() for m in _CTE_NAME.finditer(masked)}
     allowed = _available_tables(conn)
+    if allowed is None:
+        # fail-closed（3.3）：无法确认表清单时不能默认放行。
+        report.issues.append(
+            ValidationIssue(
+                "syntax",
+                "table_check_unavailable",
+                "无法读取数据库表清单，按 fail-closed 策略拒绝执行",
+            )
+        )
     if allowed is not None:
         allowed_lower = {a.lower() for a in allowed}
         unknown = [

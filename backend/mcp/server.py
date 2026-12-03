@@ -16,14 +16,23 @@ JD 加分项里提到 MCP/Skill。这个 server 用 MCP 协议（默认 stdio �
 
 from mcp.server.mcpserver import MCPServer
 
-from backend.tools.sql_executor import execute_query, get_schema as fetch_schema
+from backend.tools.sql_executor import UnsafeQueryError, execute_query, get_schema as fetch_schema
+from backend.validators.sql_validator import validate_sql
 
 server = MCPServer("datainsight-studio-sql")
 
 
 @server.tool()
-def run_sql(sql: str) -> str:
-    """在本地生活平台 SQLite 上执行只读 SELECT，返回结果行（JSON 字符串）。只允许 SELECT。"""
+def run_sql(sql: str, question: str | None = None) -> str:
+    """在本地生活平台 SQLite 上执行只读 SELECT，返回结果行（JSON 字符串）。
+
+    - 始终执行语法/安全/范围校验（由 execute_query 的执行器底座完成）；
+    - 如果提供 question，额外做指标语义校验，避免查询结果与业务口径不符；
+    - 校验不通过时抛错，不执行 SQL。
+    """
+    report = validate_sql(sql, question=question, strict_business=bool(question))
+    if not report.passed:
+        raise UnsafeQueryError(report.error_message())
     rows = execute_query(sql)
     import json
 

@@ -148,18 +148,32 @@ def rules_for(metric_key: str | None) -> dict[str, tuple[tuple[str, ...], ...]] 
 def _matched_group(
     group: tuple[str, ...], columns: set[str], tables: set[str], text: str
 ) -> bool:
+    """检查字段依赖组是否满足。
+
+    区分表名和字段名（3.6）：只有 token 在 _TABLE_TOKENS 中时才检查表集合，
+    其余 token 只检查列集合。这避免「orders 表满足 orders 字段规则」的误判，
+    同时保留「从 orders 表读取」作为有效表依赖。
+    """
     for token in group:
         lowered = token.lower()
-        # 纯字段/表名：只认真实 READ 到的列或表；这是防止别名伪装的核心。
-        if lowered in columns or lowered in tables:
+        # 字段名：只认真实 READ 到的列
+        if lowered in columns:
             return True
-        # 带空格/括号的字段表达式（如 count(distinct）：退回到实际读取列判断。
+        # 表名：只对显式标记为表依赖的 token 检查表集合
+        if lowered in _TABLE_TOKENS and lowered in tables:
+            return True
+        # 带空格/括号的字段表达式（如 count(distinct）
         if "(" in lowered:
             inner = lowered.replace("count(distinct", "").replace("(", "").replace(")", "").strip()
             if inner and inner in columns:
                 return True
-        # 极少数无法内省的情况（refs=None）由调用方标记 uncertain，不在这里放水。
     return False
+
+# 这些 token 是表名，不是字段名。在规则中作为表依赖检查。
+# 只在 _matched_group 中对这些 token 检查表集合，其余 token 只检查列。
+_TABLE_TOKENS = frozenset(
+    {"orders", "shops", "experiment_assignments", "product_events", "product_feedback", "reports"}
+)
 
 
 def evaluate_metric_binding(
@@ -209,6 +223,28 @@ def evaluate_metric_binding(
                 missing.append(" / ".join(group))
 
     if not missing:
+        # 字段依赖通过后，再做轻量公式校验（3.7）。
+        formula_status, formula_reason = _check_formula(metric_key, normalized_sql)
+        if formula_status == "mismatch":
+            return BindingResult(
+                status="mismatch",
+                metric=metric_key,
+                matched_tables=sorted(table_set),
+                matched_columns=sorted(col_set),
+                matched_tokens=tokens,
+                rule=_rule_dict(rules),
+                reason=formula_reason,
+            )
+        if formula_status == "unknown":
+            return BindingResult(
+                status="unknown",
+                metric=metric_key,
+                matched_tables=sorted(table_set),
+                matched_columns=sorted(col_set),
+                matched_tokens=tokens,
+                rule=_rule_dict(rules),
+                reason=formula_reason,
+            )
         return BindingResult(
             status="verified",
             metric=metric_key,
@@ -216,19 +252,26 @@ def evaluate_metric_binding(
             matched_columns=sorted(col_set),
             matched_tokens=tokens,
             rule=_rule_dict(rules),
-            reason="SQL 实际读取的字段满足指标口径",
+            reason="SQL 实际读取的字段满足指标口径" + (f"；{formula_reason}" if formula_reason else ""),
         )
 
     fallback = DIRECT_COLUMN_FALLBACK.get(metric_key, ())
     if fallback and any(name in col_set for name in fallback):
+        # 预计算列（如上传表里的 ctr 列）不能无条件 verified：
+        # 任意上传表都可以有同名列，但没有可信元数据证明它按正确口径计算。
+        # 只有内置表（daily_metrics / orders 等）的同名列才视为可信预计算。
+        # 这里标记为 unknown，除非后续增加了来源元数据校验。
         return BindingResult(
-            status="verified",
+            status="unknown",
             metric=metric_key,
             matched_tables=sorted(table_set),
             matched_columns=sorted(col_set),
             matched_tokens=tokens,
             rule=_rule_dict(rules),
-            reason=f"SQL 读取了表中预计算的指标列 {', '.join(fallback)}",
+            reason=(
+                f"SQL 读取了预计算列 {', '.join(fallback)}，"
+                "但无法确认其计算口径是否与指标定义一致（缺少来源元数据）"
+            ),
         )
 
     return BindingResult(
@@ -244,6 +287,54 @@ def evaluate_metric_binding(
             f"缺少：{', '.join(dict.fromkeys(missing))}"
         ),
     )
+
+
+# 受控公式规则：比率指标的分子/分母 token（按顺序）。
+# 这是轻量表达式校验，不追求完整 SQL AST；无法确认时返回 unknown，不强行 verified。
+_FORMULA_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "ctr": (("clicks",), ("impressions",)),
+    "order_cvr": (("orders", "order_id"), ("clicks",)),
+    "aov": (("gmv", "total_amount", "pay_amount", "amount"), ("orders", "order_id")),
+    "arpu": (("gmv", "total_amount", "pay_amount", "amount"), ("user_id",)),
+}
+
+
+def _check_formula(metric_key: str, normalized_sql: str) -> tuple[str, str]:
+    """轻量公式校验（3.7）。
+
+    返回 (status, reason)：verified / mismatch / unknown。
+    - 比率指标必须包含除号；
+    - 分子 token 应出现在除号前，分母 token 出现在除号后；
+    - 无法在 SQL 文本中定位时返回 unknown，而不是 verified。
+    """
+    rule = _FORMULA_RULES.get(metric_key)
+    if not rule:
+        return "not_applicable", ""
+    sql = normalized_sql or ""
+    if not sql:
+        return "unknown", "缺少 SQL 文本，无法验证计算公式"
+    if "/" not in sql:
+        return "mismatch", f"指标「{metric_key}」是比率指标，但 SQL 未包含除法运算"
+    numerator_tokens, denominator_tokens = rule
+
+    def _contains(tokens: tuple[str, ...], text: str) -> bool:
+        return any(t.lower() in text for t in tokens)
+
+    # 逐个别检查除法：多指标 SQL 中可能有多个除号（如 CTR 和 CVR 同句）。
+    # 只要存在一个除号满足「分子在前、分母在后」即视为公式方向正确；
+    # 如果只出现反向，则 mismatch；否则 unknown。
+    reverse_seen = False
+    for idx, ch in enumerate(sql):
+        if ch != "/":
+            continue
+        before, after = sql[:idx], sql[idx + 1:]
+        if _contains(numerator_tokens, before) and _contains(denominator_tokens, after):
+            return "verified", "分子在除号前、分母在除号后"
+        if _contains(denominator_tokens, before) and _contains(numerator_tokens, after):
+            reverse_seen = True
+    if reverse_seen:
+        return "mismatch", f"指标「{metric_key}」的分子/分母方向相反"
+    return "unknown", f"无法确认指标「{metric_key}」的分子/分母与除法的关系"
 
 
 def _rule_dict(rules: dict[str, tuple[tuple[str, ...], ...]]) -> dict[str, Any]:

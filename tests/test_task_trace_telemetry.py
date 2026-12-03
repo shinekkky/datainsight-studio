@@ -229,3 +229,92 @@ def test_api_records_report_and_feedback_events() -> None:
     finally:
         conn.close()
     assert n >= 1
+
+
+# ---- 6.1 并发 finish 竞态 ----
+
+def test_concurrent_finish_does_not_overwrite() -> None:
+    """两个并发 finish 不应让任务终态被覆盖。"""
+    import concurrent.futures as cf
+
+    task_id = tasks.start_task("funnel", "analysis")
+    with cf.ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(tasks.finish_task, task_id, "success")
+        f2 = ex.submit(tasks.finish_task, task_id, "failed", error="late")
+    r1, r2 = f1.result(), f2.result()
+    # 只有第一个成功的 finish 为 True，第二个返回 False（已是终态）
+    assert r1 != r2  # 一个 True 一个 False
+    done = tasks.get_task(task_id)
+    assert done["status"] in ("success", "failed")
+
+
+# ---- 6.2 超时回收写入 duration_ms ----
+
+def test_reap_stale_tasks_writes_duration() -> None:
+    task_id = tasks.start_task("anomaly", "analysis")
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE analysis_tasks SET created_at = '2020-01-01T00:00:00' WHERE task_id = ?",
+            (task_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    tasks.reap_stale_tasks(1)
+    done = tasks.get_task(task_id)
+    assert done["status"] == "timeout"
+    assert done["duration_ms"] is not None
+    assert done["duration_ms"] > 0
+
+
+# ---- 6.3 attach 不允许不同 ID 覆盖 ----
+
+def test_attach_rejects_overwrite_with_different_id() -> None:
+    task_id = tasks.start_task("funnel", "analysis")
+    tasks.attach_trace(task_id, "trace_001")
+    # 同一个 ID 幂等
+    tasks.attach_trace(task_id, "trace_001")
+    # 不同 ID 覆盖 → 拒绝
+    with pytest.raises(ValueError, match="覆盖"):
+        tasks.attach_trace(task_id, "trace_002")
+    assert tasks.get_task(task_id)["trace_id"] == "trace_001"
+
+
+# ---- 6.5 limit 校验 ----
+
+def test_list_tasks_limit_is_clamped() -> None:
+    # 负数 limit 不应返回全部记录
+    result = tasks.list_tasks(limit=-1)
+    assert len(result) <= 500  # 被钳制到合理上限
+
+
+# ---- 7.3 feedback 校验：bool rating 被拒绝 ----
+
+def test_feedback_rejects_bool_rating() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="布尔值"):
+        telemetry.record_feedback({"target_type": "answer", "rating": True})
+
+
+def test_feedback_rejects_string_helpful() -> None:
+    """字符串 'false' 被正确转为 0（不是 True），非布尔字符串被拒绝。"""
+    # "false" 应转为 0（不报错，因为 bool("false") 会错误地为 True，这里修正了）
+    fid = telemetry.record_feedback({"target_type": "answer", "helpful": "false"})
+    assert fid > 0
+    # 非布尔/非0/1 字符串被拒绝
+    with pytest.raises(ValueError, match="helpful"):
+        telemetry.record_feedback({"target_type": "answer", "helpful": "maybe"})
+
+
+# ---- 7.4 avg_rating 无样本返回 None ----
+
+def test_avg_rating_none_without_samples(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(connection_module, "DB_PATH", tmp_path / "rating.db")
+    # 只写入 comment，不评分
+    telemetry.record_feedback({"target_type": "answer", "comment": "good"})
+    metrics = telemetry.product_metrics(days=30)
+    assert metrics["csat"] is None
+    for fb in metrics["feedback_by_target"]:
+        assert fb["avg_rating"] is None

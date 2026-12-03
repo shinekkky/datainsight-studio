@@ -6,9 +6,9 @@
 ![Python](https://img.shields.io/badge/python-3.10+-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688)
 ![SQLite](https://img.shields.io/badge/DB-SQLite-003B57)
-![Tests](https://img.shields.io/badge/tests-120%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-262%20passed-brightgreen)
 ![Product](https://img.shields.io/badge/product-9%20pages%20%2F%204%20modules-0f8b8d)
-![Eval](https://img.shields.io/badge/eval-NL2SQL%2016%2F16%20%C2%B7%20benchmark%2060-6b4fbb)
+![Eval](https://img.shields.io/badge/eval-v1%206%2F6%20%C2%B7%20benchmark%2060-6b4fbb)
 ![V2](https://img.shields.io/badge/V2-reliability%20%2F%20trace%20%2F%20cost%20%2F%20eval-0f8b8d)
 
 ---
@@ -82,7 +82,7 @@ DataInsight Studio 从一个 SQL Agent 项目出发，升级成一套**完整的
 - **留存复购**：Cohort 留存热力图、复购率、活跃天数分布。
 - **用户/商家分层**：GMV 三档、帕累托集中度。
 - **多维对比**：指标 × 城市/品类。
-- **A/B 实验**：双侧 z 检验、p 值、95% CI、MDE、SRM、护栏与决策建议。
+- **A/B 实验**：Welch t 检验、alpha 配置化、95% CI、MDE、SRM、护栏与决策建议；实验窗口、退款/取消订单、小样本与额外 variant 均有处理。
 
 > 分析结果统一回答五个问题：变化是什么、集中在哪里、哪些因素可能相关、证据是什么、下一步做什么；相关不写成因果。
 
@@ -124,7 +124,7 @@ flowchart LR
 
 | 类别 | 内容 |
 |---|---|
-| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、229 项测试 |
+| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、262 项测试 |
 | 🟡 Designed（设计完成，未实现） | **RBAC — Designed**、**Multi-tenancy — Designed**、**Audit logging — Designed**；三类角色与权限矩阵、假设画像、四模块信息架构 |
 | 🔴 Planned（规划） | 真实数据源连接、真实用户可用性测试、字段级权限 / 查询成本治理 / 数据库只读账号 |
 
@@ -247,8 +247,8 @@ python -m evaluation.run_eval --llm    # 含 LLM（需 key）
 
 | 模式 | case | 通过 | 正确率 |
 |---|---:|---:|---:|
-| v1 手写 SQL | 16 | 16 | 100% |
-| v2 LLM | 16 | 需 key | — |
+| v1 手写 SQL（适用 6 条） | 6 | 6 | 100% |
+| v2 LLM（16 条） | 16 | 需 key | — |
 
 > 16 条是项目内测试集，不能外推为"任意问题 100% 正确"。
 
@@ -295,7 +295,7 @@ curl -X POST 'http://127.0.0.1:8020/api/eval/run?mode=product'
 | 评测 | 结果 | 说明 |
 |---|---:|---|
 | 可靠性层（期望 SQL） | 60 / 60 | SQL / 结果 / 证据三层全部接受合法分析 |
-| 规则 Agent v1 | 1 / 60 | 规则只覆盖 2 个意图；低分是能力边界，不是评测 bug |
+| 规则 Agent v1 | 0 / 60 | 规则只覆盖 2 个意图；低分是能力边界，不是评测 bug |
 | 故障检出 A/B · 语义/结果/证据 | 基线 0% → 增强 100% | 注入 9 个故障，全部拦截 |
 | 故障检出 A/B · 安全类 | 100% → 100% | 旧只读正则已能拦截，不计为新增能力 |
 | 合法用例误报 | 0 / 60 | 新增校验没有误杀正常分析 |
@@ -361,7 +361,7 @@ FastAPI（backend/api/main.py）
    ├── 经营分析 BusinessOpsAgent（规则计算，可解释）
    │     ├── overview / anomaly / funnel / retention / dimension
    │     ├── segments（用户/商家）
-   │     └── experiment（z 检验 + CI + SRM + 护栏 + 决策）
+   │     └── experiment（Welch t + CI + SRM + 护栏 + 决策）
    ├── 统一任务 analysis_tasks（task_id 关联历史 / 报告 / Trace）
    ├── 智能报告 reports.py（结构化章节 + 证据校验 + Markdown + 落库）
    ├── 指标中心 metrics_catalog.py（单一事实源）
@@ -562,7 +562,7 @@ docs/
 ├── PRODUCT_EVALUATION.md
 ├── METRICS.md
 └── interview.md
-tests/                         # 229 个测试
+tests/                         # 262 个测试
 main.py                        # uvicorn 入口（端口 8020）
 ```
 
@@ -572,7 +572,7 @@ main.py                        # uvicorn 入口（端口 8020）
 
 ```bash
 pytest -q
-# 229 passed
+# 262 passed
 ```
 
 覆盖：
@@ -587,7 +587,7 @@ pytest -q
 - 产品埋点、反馈、指标聚合、无样本返回 null、Token 统计
 - 新增 API 契约
 - 数据上传与动态 schema
-- **可靠性层**：指标语义（别名伪装 / 比率分子分母）、结果区间 / NaN / 截断 / 空漏斗 / 缺失统计量
+- **可靠性层**：指标语义（别名伪装 / 比率分子分母 / 公式方向）、结果区间 / NaN / 截断 / 空漏斗 / 缺失统计量
 - **Evidence**：指标 / 时间 / 维度上下文、observed / baseline 复核、计算表达式限制、序列化恢复、启发式抽取不冒充 verified
 - **Trace**：步骤与证据落库、证据上下文、失败节点、任务关联、报告证据链、持久化失败可观测
 - **成本与缓存**：价格配置、成本聚合、缓存失效、上下文裁剪、规则路由

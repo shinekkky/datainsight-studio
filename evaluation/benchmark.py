@@ -102,6 +102,7 @@ def run_oracle_suite(limit: int | None = None) -> dict[str, Any]:
             query=case["expected_sql"],
             rows=rows,
             result_summary=f"返回 {len(rows)} 行",
+            metric=case.get("metric"),
         )
         value = _first_numeric(rows)
         claim = EvidenceValidator(store).new_claim(

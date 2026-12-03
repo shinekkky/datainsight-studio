@@ -484,11 +484,17 @@ class LlmSqlAgent:
         truncated = any(
             item.get("truncated") for item in reliability.get("result_validations", [])
         )
+        # unknown 指标口径向下游传递（3.5）：可执行，但不能声称已验证。
+        semantic_unknown = any(
+            item.get("semantic_status") == "unknown"
+            for item in reliability.get("sql_validations", [])
+        )
         if (
             reliability.get("blocked_sql")
             or result_failed
             or truncated
             or evidence.get("unverified")
+            or semantic_unknown
         ):
             reliability["overall"] = "needs_review"
         else:

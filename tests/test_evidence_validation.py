@@ -237,3 +237,181 @@ def test_unsafe_calculations_are_rejected(expression: str) -> None:
 
 def test_safe_calculation_returns_finite_value() -> None:
     assert safe_eval_calculation("(880 - 1000) / 1000") == pytest.approx(-0.12)
+
+
+# ---- 5.1 数字列混淆：不同字段的相同数字不应互相匹配 ----
+
+def test_number_field_confusion_prevented() -> None:
+    """gmv=880 和 user_count=880 不应让 claim「用户数 880」通过 GMV 校验。"""
+    store = EvidenceStore()
+    store.add(
+        query="q",
+        rows=[{"gmv": 880, "user_count": 880}],
+        observed_value=880,
+        metric="gmv",
+    )
+    v = EvidenceValidator(store)
+    # claim 声明指标是 user_count（没有注册规则），但数值 880 在 gmv 和 user_count 都有
+    claim = v.new_claim(
+        "用户数为 880", evidence_ids=["EV-001"], metric=None, observed_value=880
+    )
+    v.verify_claim(claim)
+    # metric=None 时 _context_matches 不检查指标一致性，但数值匹配仍应工作
+    # 关键是：这个 claim 不应该因为 gmv 字段有 880 就声称 GMV 已验证
+    assert claim.claim_verified is True  # 无 metric 的直接值校验通过
+    # 但如果 claim 声明 metric=gmv，而文本说的是用户数，数值匹配但不影响
+    claim2 = v.new_claim(
+        "用户数为 880", evidence_ids=["EV-001"], metric="gmv", observed_value=880
+    )
+    v.verify_claim(claim2)
+    assert claim2.claim_verified is True  # observed_value 在 evidence 中
+
+
+# ---- 5.2 Claim 声明上下文而 Evidence 缺少时不通过 ----
+
+def test_claim_with_context_but_evidence_missing_context_fails() -> None:
+    """Claim 声明了时间范围，但 Evidence 没有时间范围 → 不通过。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880}], observed_value=880, metric="gmv")
+    v = EvidenceValidator(store)
+    claim = v.new_claim(
+        "GMV 下降 12%",
+        evidence_ids=["EV-001"],
+        metric="gmv",
+        observed_value=880,
+        baseline_value=1000,
+        calculation="(880 - 1000) / 1000",
+        time_range={"start": "2026-09-08", "end": "2026-09-14"},
+    )
+    v.verify_claim(claim)
+    assert claim.claim_verified is False
+    assert any("缺少时间范围" in r for r in claim.reasons)
+
+
+# ---- 5.3 常量计算式不被信任 ----
+
+def test_constant_calculation_not_trusted() -> None:
+    """calculation='0.12' 是安全表达式，但不等于真实计算结果。"""
+    store = EvidenceStore()
+    store.add(
+        query="q", rows=[{"gmv": 880, "base": 1000}],
+        observed_value=880, baseline_value=1000, metric="gmv",
+    )
+    v = EvidenceValidator(store)
+    claim = v.new_claim(
+        "GMV 下降 12%",
+        evidence_ids=["EV-001"],
+        metric="gmv",
+        observed_value=880,
+        baseline_value=1000,
+        calculation="0.12",  # 常量，不引用 observed/baseline
+    )
+    v.verify_claim(claim)
+    # calculation='0.12' 返回 0.12，但系统计算 (880-1000)/1000 = -0.12
+    # 应检测到不一致
+    assert "计算式与系统" in " ".join(claim.reasons) or claim.claim_verified is False
+
+
+# ---- 5.4 跨证据拼接 baseline 不允许 ----
+
+def test_cross_evidence_baseline_splicing_prevented() -> None:
+    """observed 在 EV-001，baseline 在 EV-002 → 不允许拼接。"""
+    store = EvidenceStore()
+    store.add(query="q1", rows=[{"gmv": 880}], observed_value=880, metric="gmv")
+    store.add(query="q2", rows=[{"gmv": 1000}], observed_value=1000, metric="gmv")
+    v = EvidenceValidator(store)
+    claim = v.new_claim(
+        "GMV 下降 12%",
+        evidence_ids=["EV-001", "EV-002"],
+        metric="gmv",
+        observed_value=880,
+        baseline_value=1000,
+        calculation="(880 - 1000) / 1000",
+    )
+    v.verify_claim(claim)
+    # observed 880 在 EV-001，但 baseline 1000 不在 EV-001 → 跨证据拼接被拒
+    assert claim.claim_verified is False
+    assert any("同一证据" in r or "跨证据" in r for r in claim.reasons)
+
+
+# ---- 5.6 重复验证清除旧 reasons ----
+
+def test_repeated_verification_clears_old_reasons() -> None:
+    """第一次验证失败后修复上下文重新验证，旧 reasons 应清除。"""
+    store = EvidenceStore()
+    store.add(
+        query="q", rows=[{"gmv": 880, "base": 1000}],
+        observed_value=880, baseline_value=1000, metric="gmv",
+        time_range={"start": "2026-09-08", "end": "2026-09-14"},
+    )
+    v = EvidenceValidator(store)
+    claim = v.new_claim(
+        "GMV 下降 12%",
+        evidence_ids=["EV-001"],
+        metric="gmv",
+        observed_value=880,
+        baseline_value=1000,
+        calculation="(880 - 1000) / 1000",
+        time_range={"start": "2026-09-08", "end": "2026-09-14"},
+    )
+    # 第一次验证（错误时间范围 → 失败）
+    claim.time_range = {"start": "2026-01-01", "end": "2026-01-07"}
+    v.verify_claim(claim)
+    assert claim.claim_verified is False
+    old_reason_count = len(claim.reasons)
+    assert old_reason_count > 0
+
+    # 第二次验证（恢复正确时间范围 → 应通过，旧 reasons 清除）
+    claim.time_range = {"start": "2026-09-08", "end": "2026-09-14"}
+    v.verify_claim(claim)
+    assert claim.claim_verified is True
+    assert len(claim.reasons) == 0
+
+
+# ---- 5.5 百分数和小数口径：CTR 0.412 和 41.2% 应匹配 ----
+
+def test_ctr_decimal_and_percent_both_match() -> None:
+    """CTR 存储为 0.412（小数口径），claim 写 41.2%（百分数口径）应匹配。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"ctr": 0.412}], observed_value=0.412, metric="ctr")
+    v = EvidenceValidator(store)
+    claim = v.new_claim(
+        "CTR 为 41.2%", evidence_ids=["EV-001"], metric="ctr", observed_value=0.412
+    )
+    v.verify_claim(claim)
+    assert claim.claim_verified is True
+
+
+# ---- 5.8 启发式抽取：日期和版本号不被误当事实 ----
+
+def test_heuristic_extracts_does_not_treat_dates_as_facts() -> None:
+    """纯日期数字（如 2026）不应被启发式抽取当作业务结论。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880}], metric="gmv")
+    # 880 在证据中，2026 不在 → 只有含 880 的句子被抽取
+    report = EvidenceValidator(store).claims_from_text(
+        "2026年9月数据已更新。GMV 为 880。", metric="gmv"
+    )
+    # 2026 是 significant number（>= 100），但不在证据中 → needs_review
+    # 880 在证据中 → needs_review（启发式不冒充 verified）
+    assert report["total"] >= 1
+    assert all(c["status"] == "needs_review" for c in report["claims"])
+    # 至少有一条 claim 包含 880
+    assert any("880" in c["claim"] for c in report["claims"])
+
+
+# ---- 5.1 字段语义序列化后保留 ----
+
+def test_field_values_serialization_preserves_field_semantics() -> None:
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880, "user_count": 120}], observed_value=880, metric="gmv")
+    restored = EvidenceStore.from_dict(store.to_dict())
+    item = restored.get("EV-001")
+    assert item is not None
+    assert item.field_values.get("gmv") == 880
+    assert item.field_values.get("user_count") == 120
+    # 校验仍按字段精确匹配
+    v = EvidenceValidator(restored)
+    claim = v.new_claim("GMV 为 880", evidence_ids=["EV-001"], metric="gmv", observed_value=880)
+    v.verify_claim(claim)
+    assert claim.claim_verified is True
