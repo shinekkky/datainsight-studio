@@ -44,7 +44,7 @@
 | A/B | 未下单用户被排除出报告分母；退款/取消/失败口径不统一 | P1 | `backend/experiments/experiment_report.py`、`metric_analysis.py`、`tests/test_benchmark_and_experiments.py` | 非下单用户分母、退款/取消/失败测试通过 | 已修复 |
 | A/B | 重复用户进入多个组；SRM 硬编码 50/50；alpha 未贯穿护栏；基线 0 返回 0% | P1 | `backend/agents/business_ops.py`、`backend/experiments/metric_analysis.py`、`experiment_report.py` | 重复分流拒绝、配置化 SRM、alpha 传递、相对提升 None 测试通过 | 已修复 |
 | CI | 仓库没有 GitHub Actions / 其他 CI 配置 | P1 | 无 | 本地 `pytest -q` 343 passed；无法报告 CI 通过 | 未解决（明确记录，不冒充） |
-| 文档 | README 测试数、可信度边界、Token/A/B 口径与实际不一致 | P1 | `README.md`、`docs/technical/engineering_hardening.md`、`docs/product/product_evaluation.md`、`docs/interview.md`、`docs/product/PRD_v1.0.md` | 测试数更新为 317；新增边界说明 | 已更新 |
+| 文档 | README 测试数、可信度边界、Token/A/B 口径与实际不一致 | P1 | `README.md`、`docs/technical/engineering_hardening.md`、`docs/product/product_evaluation.md`、`docs/interview.md`、`docs/product/PRD_v1.0.md` | 测试数更新为 343（263→317→339→343，保留历史快照）；新增边界说明 | 已更新 |
 
 ## 3. 关键设计决策
 
