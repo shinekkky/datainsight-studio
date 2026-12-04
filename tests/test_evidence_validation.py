@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from backend.validators.evidence_validator import (
+    Evidence,
     EvidenceStore,
     EvidenceValidator,
     safe_eval_calculation,
@@ -415,3 +416,188 @@ def test_field_values_serialization_preserves_field_semantics() -> None:
     claim = v.new_claim("GMV 为 880", evidence_ids=["EV-001"], metric="gmv", observed_value=880)
     v.verify_claim(claim)
     assert claim.claim_verified is True
+
+
+# ---- 最终收尾：Evidence / Claim 可信度闭环反例 ----
+
+def test_gmv_claim_cannot_use_unrelated_user_count_field() -> None:
+    """Evidence 里只有 user_count=880 时，GMV=880 不能靠数字相同通过。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"user_count": 880}], observed_value=880, metric="gmv")
+    v = EvidenceValidator(store)
+    claim = v.new_claim("GMV 为 880", evidence_ids=["EV-001"], metric="gmv", observed_value=880)
+    v.verify_claim(claim)
+    assert claim.evidence_matched is False
+    assert claim.claim_verified is False
+    assert any("观测值" in r for r in claim.reasons)
+
+
+def test_claim_metric_requires_evidence_metric() -> None:
+    """Claim 声明 metric，但 Evidence 没有 metric，不能默认通过。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880}], observed_value=880)
+    claim = EvidenceValidator(store).new_claim(
+        "GMV 为 880", evidence_ids=["EV-001"], metric="gmv", observed_value=880
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert claim.claim_verified is False
+    assert any("缺少指标" in r for r in claim.reasons)
+
+
+def test_claim_dimensions_require_evidence_dimensions() -> None:
+    """Claim 声明维度，但 Evidence 没有维度信息，不能通过。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880}], observed_value=880, metric="gmv")
+    claim = EvidenceValidator(store).new_claim(
+        "天津 GMV 为 880",
+        evidence_ids=["EV-001"],
+        metric="gmv",
+        observed_value=880,
+        dimensions=["city"],
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert claim.claim_verified is False
+    assert any("缺少维度" in r for r in claim.reasons)
+
+
+def test_constant_calculation_cannot_prove_observed_without_baseline() -> None:
+    """calculation='1' 是安全表达式，但不能证明 observed_value=880。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880}], observed_value=880, metric="gmv")
+    claim = EvidenceValidator(store).new_claim(
+        "GMV 为 880",
+        evidence_ids=["EV-001"],
+        metric="gmv",
+        observed_value=880,
+        calculation="1",
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert claim.calculation_safe is True
+    assert claim.calculation_verified is False
+    assert claim.claim_verified is False
+
+
+def test_unit_scaling_not_applied_to_gmv() -> None:
+    """GMV=10000 时，claim 写 100（或 100%）不能靠 ×100/÷100 通过。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 10000}], observed_value=10000, metric="gmv")
+    claim = EvidenceValidator(store).new_claim(
+        "GMV 为 100", evidence_ids=["EV-001"], metric="gmv", observed_value=100
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert claim.evidence_matched is False
+    assert claim.claim_verified is False
+
+
+def test_baseline_must_have_baseline_semantics() -> None:
+    """同一字段 gmv=880 不能同时被当作 observed 和 baseline。"""
+    store = EvidenceStore()
+    store.add(query="q", rows=[{"gmv": 880}], observed_value=880, metric="gmv")
+    claim = EvidenceValidator(store).new_claim(
+        "GMV 持平 0%",
+        evidence_ids=["EV-001"],
+        metric="gmv",
+        observed_value=880,
+        baseline_value=880,
+        calculation="(880 - 880) / 880",
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert claim.claim_verified is False
+    assert any("基线" in r for r in claim.reasons)
+
+
+def test_legacy_evidence_is_not_fully_trusted() -> None:
+    """旧版 Evidence 没有 schema_version / 字段语义，只能 needs_review。"""
+    legacy = Evidence.from_dict(
+        {
+            "evidence_id": "EV-001",
+            "query": "q",
+            "observed_value": 880,
+            "metric": "gmv",
+            "numbers": [880],
+        }
+    )
+    store = EvidenceStore()
+    store._items["EV-001"] = legacy
+    claim = EvidenceValidator(store).new_claim(
+        "GMV 为 880", evidence_ids=["EV-001"], metric="gmv", observed_value=880
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert legacy.legacy is True
+    assert claim.claim_verified is False
+    assert any("旧版" in r for r in claim.reasons)
+
+
+def test_duplicate_evidence_id_is_rejected() -> None:
+    """同一任务内重复 Evidence ID 不能静默覆盖。"""
+    store = EvidenceStore()
+    store.add(query="q1", rows=[{"gmv": 1}], evidence_id="EV-X")
+    with pytest.raises(ValueError, match="EV-X"):
+        store.add(query="q2", rows=[{"gmv": 2}], evidence_id="EV-X")
+    assert store.get("EV-X").observed_value is None
+    assert store.get("EV-X").row_count == 1
+
+
+def test_evidence_from_dict_rejects_invalid_structure() -> None:
+    """非法结构输入应显式拒绝，而不是静默降级为可信数据。"""
+    invalid_payloads = [
+        {"evidence_id": "EV-1", "dimensions": "city"},
+        {"evidence_id": "EV-1", "filters": ["city"]},
+        {"evidence_id": "EV-1", "time_range": "2026-09"},
+        {"evidence_id": "EV-1", "field_values": [880]},
+        {"evidence_id": "EV-1", "row_count": "many"},
+    ]
+    for payload in invalid_payloads:
+        with pytest.raises(ValueError):
+            Evidence.from_dict(payload)
+
+
+def test_evidence_serialization_has_schema_version_and_field_semantics() -> None:
+    store = EvidenceStore()
+    store.add(
+        query="q", rows=[{"gmv": 880, "user_count": 120}], observed_value=880, metric="gmv"
+    )
+    payload = store.to_dict()
+    assert payload["items"][0]["schema_version"] == 2
+    restored = EvidenceStore.from_dict(payload)
+    item = restored.get("EV-001")
+    assert item is not None
+    assert item.legacy is False
+    assert item.field_values["gmv"] == 880
+    assert item.field_values["user_count"] == 120
+    assert item.field_value_lists["gmv"] == [880.0]
+
+
+def test_multi_evidence_mixed_time_range_is_rejected() -> None:
+    """同一 Claim 绑定不同时间范围的证据，即使数值能对上也不能拼接。"""
+    store = EvidenceStore()
+    store.add(
+        query="q1",
+        rows=[{"gmv": 880}],
+        observed_value=880,
+        metric="gmv",
+        time_range={"start": "2026-10-01", "end": "2026-10-07"},
+        dimensions=["city"],
+        filters={"city": "天津"},
+    )
+    store.add(
+        query="q2",
+        rows=[{"gmv": 800}],
+        observed_value=800,
+        metric="gmv",
+        time_range={"start": "2026-09-01", "end": "2026-09-07"},
+        dimensions=["city"],
+        filters={"city": "上海"},
+    )
+    claim = EvidenceValidator(store).new_claim(
+        "天津 GMV 下降 8.3%",
+        evidence_ids=["EV-001", "EV-002"],
+        metric="gmv",
+        observed_value=880,
+        baseline_value=800,
+        calculation="(880 - 800) / 800",
+        time_range={"start": "2026-10-01", "end": "2026-10-07"},
+    )
+    EvidenceValidator(store).verify_claim(claim)
+    assert claim.claim_verified is False
+    assert any("时间范围" in r for r in claim.reasons)

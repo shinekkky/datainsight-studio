@@ -33,7 +33,7 @@ class MetricComparison:
     control_n: int
     treatment_n: int
     absolute_diff: float
-    relative_lift: float
+    relative_lift: float | None  # 基线为 0 时不可计算
     p_value: float
     confidence_level: float
     ci_low: float
@@ -51,7 +51,9 @@ class MetricComparison:
             "control_n": self.control_n,
             "treatment_n": self.treatment_n,
             "absolute_diff": round(self.absolute_diff, 6),
-            "relative_lift": round(self.relative_lift, 6),
+            "relative_lift": (
+                round(self.relative_lift, 6) if self.relative_lift is not None else None
+            ),
             "p_value": round(self.p_value, 6),
             "confidence_level": self.confidence_level,
             "ci_low": round(self.ci_low, 6),
@@ -97,7 +99,7 @@ def compare_rates(
         control_n=control_total,
         treatment_n=treatment_total,
         absolute_diff=diff,
-        relative_lift=diff / p1 if p1 else 0.0,
+        relative_lift=(diff / p1) if p1 else None,
         p_value=p_value,
         confidence_level=confidence_level,
         ci_low=ci_low,
@@ -150,7 +152,7 @@ def compare_means(
         control_n=n1,
         treatment_n=n2,
         absolute_diff=diff,
-        relative_lift=diff / m1 if m1 else 0.0,
+        relative_lift=(diff / m1) if m1 else None,
         p_value=p_value,
         confidence_level=confidence_level,
         ci_low=ci_low,
@@ -282,22 +284,55 @@ def adjust_p_values(
 def variant_metric_summary(
     orders: list[dict[str, Any]],
     metric_names: tuple[str, ...] | None = None,
+    assignments: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, tuple[float, int]]]:
     """按变体汇总实验指标。
 
-    只统计 **pay_status='success'** 的订单——支付成功才是成交，
-    这正是「点了支付按钮 ≠ 支付成功」在指标层的落点。
+    订单口径：
+    - 只把 pay_status='success' 且 order_status != 'cancelled' 的订单计入 GMV/订单数；
+    - GMV 扣除 refund_amount，净额不低于 0；
+    - paid_order_rate 的分子是成交流水，分母是该变体窗口内全部订单（含失败/取消）。
 
-    返回 {变体: {指标名: (值, 样本量)}}。
+    assignments 不为空时，分母使用完整随机分流用户（含未下单用户）；
+    不传 assignments 时只使用下单用户，调用方必须明确知道这一限制。
     """
     names = metric_names or ("avg_gmv", "avg_orders", "aov", "paid_order_rate")
+    assignment_variants: dict[str, str] = {}
+    if assignments is not None:
+        for item in assignments:
+            uid = item.get("user_id")
+            variant = item.get("variant")
+            if uid is not None and variant:
+                assignment_variants[str(uid)] = str(variant)
+
     by_user: dict[tuple[str, str], dict[str, float]] = {}
+    if assignments is not None:
+        for uid, variant in assignment_variants.items():
+            by_user[(variant, uid)] = {"gmv": 0.0, "orders": 0.0}
+    total_orders_by_variant: dict[str, int] = {}
+    paid_orders_by_variant: dict[str, int] = {}
+
     for order in orders:
-        if order.get("pay_status") != "success":
+        uid = str(order.get("user_id"))
+        if assignments is not None:
+            if uid not in assignment_variants:
+                continue
+            variant = assignment_variants[uid]
+        else:
+            variant = str(order.get("variant") or "")
+            if not variant:
+                continue
+        total_orders_by_variant[variant] = total_orders_by_variant.get(variant, 0) + 1
+        if order.get("pay_status") != "success" or order.get("order_status") == "cancelled":
             continue
-        key = (order["variant"], order["user_id"])
-        agg = by_user.setdefault(key, {"gmv": 0.0, "orders": 0.0})
-        agg["gmv"] += float(order.get("total_amount", 0.0))
+        paid_orders_by_variant[variant] = paid_orders_by_variant.get(variant, 0) + 1
+        agg = by_user.setdefault((variant, uid), {"gmv": 0.0, "orders": 0.0})
+        net = max(
+            float(order.get("total_amount", 0.0))
+            - float(order.get("refund_amount", 0.0) or 0.0),
+            0.0,
+        )
+        agg["gmv"] += net
         agg["orders"] += 1
 
     grouped: dict[str, list[dict[str, float]]] = {}
@@ -317,22 +352,50 @@ def variant_metric_summary(
         if "aov" in names:
             metrics["aov"] = (total_gmv / total_orders if total_orders else 0.0, total_orders)
         if "paid_order_rate" in names:
-            metrics["paid_order_rate"] = (1.0, n)
+            all_orders = total_orders_by_variant.get(variant, 0)
+            paid = paid_orders_by_variant.get(variant, 0)
+            metrics["paid_order_rate"] = (
+                paid / all_orders if all_orders else 0.0,
+                all_orders,
+            )
         summary[variant] = metrics
     return summary
 
 
 def variant_user_values(
-    orders: list[dict[str, Any]], variant: str, metric: str = "gmv"
+    orders: list[dict[str, Any]],
+    variant: str,
+    metric: str = "gmv",
+    assignments: list[dict[str, Any]] | None = None,
 ) -> list[float]:
-    """取出某变体下每位用户的指标值（用于连续型检验的用户级样本）。"""
-    per_user: dict[str, float] = {}
-    counts: dict[str, int] = {}
+    """取出某变体下每位用户的指标值（用于连续型检验的用户级样本）。
+
+    assignments 不为空时，未下单用户以 0 纳入 gmv/orders 样本；
+    aov 只对下单用户有定义，不使用 0 填充。
+    """
+    assigned_users: list[str] = []
+    if assignments is not None:
+        assigned_users = [
+            str(item["user_id"])
+            for item in assignments
+            if item.get("variant") == variant and item.get("user_id") is not None
+        ]
+    per_user: dict[str, float] = {uid: 0.0 for uid in assigned_users}
+    counts: dict[str, int] = {uid: 0 for uid in assigned_users}
     for order in orders:
-        if order.get("variant") != variant or order.get("pay_status") != "success":
+        uid = str(order.get("user_id"))
+        if assignments is not None and uid not in per_user:
             continue
-        uid = order["user_id"]
-        per_user[uid] = per_user.get(uid, 0.0) + float(order.get("total_amount", 0.0))
+        if assignments is None and order.get("variant") != variant:
+            continue
+        if order.get("pay_status") != "success" or order.get("order_status") == "cancelled":
+            continue
+        net = max(
+            float(order.get("total_amount", 0.0))
+            - float(order.get("refund_amount", 0.0) or 0.0),
+            0.0,
+        )
+        per_user[uid] = per_user.get(uid, 0.0) + net
         counts[uid] = counts.get(uid, 0) + 1
     if metric == "gmv":
         return list(per_user.values())

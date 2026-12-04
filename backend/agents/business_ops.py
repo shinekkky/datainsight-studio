@@ -642,6 +642,26 @@ class BusinessOpsAgent:
                 "answer": "缺少实验对照组或实验组数据。",
             }
 
+        # 分流单元必须是用户且互斥；同一用户同时出现在多个组时，
+        # 组间样本不再独立，不能给出实验结论。
+        user_variants: dict[str, set[str]] = {}
+        for row in rows:
+            user_variants.setdefault(str(row["user_id"]), set()).add(str(row["grp"]))
+        duplicated_users = {
+            uid: variants for uid, variants in user_variants.items() if len(variants) > 1
+        }
+        if duplicated_users:
+            sample = ", ".join(sorted(duplicated_users)[:5])
+            return {
+                "type": "ab_experiment",
+                "status": "unsupported",
+                "assignment_source": assignment_source,
+                "answer": (
+                    f"检测到 {len(duplicated_users)} 个用户同时出现在多个实验组"
+                    f"（例如 {sample}），分流不互斥，无法进行无偏的 A/B 分析。"
+                ),
+            }
+
         control = _group_stats(groups["control"])
         treatment = _group_stats(groups["treatment"])
         n1, n2 = control["n"], treatment["n"]
@@ -714,15 +734,17 @@ class BusinessOpsAgent:
                 "orders_per_user", "人均订单数",
                 control["avg_orders"], treatment["avg_orders"],
                 control["std_orders"], treatment["std_orders"], n1, n2,
+                alpha=alpha,
             ),
             _guardrail(
                 "aov", "客单价",
                 control["avg_aov"], treatment["avg_aov"],
                 control["std_aov"], treatment["std_aov"],
                 control["aov_n"], treatment["aov_n"],
+                alpha=alpha,
             ),
         ]
-        srm = _srm(n1, n2)
+        srm = _srm(n1, n2, expected_ratio=config.get("expected_ratio"))
         decision = _experiment_decision(
             significant,
             lift_rel,
@@ -867,6 +889,7 @@ def _experiment_config() -> dict[str, Any]:
         "owner": "增长实验组",
         "alpha": 0.05,
         "status_label": "已完成",
+        "expected_ratio": {"control": 0.5, "treatment": 0.5},
     }
     try:
         rows = _analysis_query(
@@ -885,6 +908,26 @@ def _experiment_config() -> dict[str, Any]:
         "draft": "草稿",
         "stopped": "已停止",
     }
+    expected_ratio = dict(default["expected_ratio"])
+    try:
+        variants = json.loads(row.get("variants_json") or "[]")
+        weights = {
+            str(v.get("name")): float(v.get("weight") or 0.0)
+            for v in variants
+            if isinstance(v, dict) and v.get("name")
+        }
+        total_weight = sum(weights.values())
+        if (
+            total_weight > 0
+            and "control" in weights
+            and "treatment" in weights
+        ):
+            expected_ratio = {
+                "control": weights["control"] / total_weight,
+                "treatment": weights["treatment"] / total_weight,
+            }
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
     return {
         "experiment_id": row.get("experiment_id") or _EXPERIMENT_ID,
         "name": row.get("name") or default["name"],
@@ -894,6 +937,7 @@ def _experiment_config() -> dict[str, Any]:
         "owner": row.get("owner") or default["owner"],
         "alpha": float(row.get("alpha") or 0.05),
         "status_label": status_map.get(row.get("status") or "", row.get("status") or "未知"),
+        "expected_ratio": expected_ratio,
     }
 
 
@@ -1251,18 +1295,21 @@ def _guardrail(
     treatment_std: float,
     n1: int,
     n2: int,
+    alpha: float = 0.05,
 ) -> dict[str, Any]:
     """护栏指标：组间差异 + 显著性 + 是否出现负向回退。"""
     diff = treatment - control
-    relative = diff / control if control else 0.0
+    relative = diff / control if control else None
     n1 = max(1, int(n1))
     n2 = max(1, int(n2))
     se = math.sqrt(control_std ** 2 / n1 + treatment_std ** 2 / n2)
     z = diff / se if se else 0.0
     p = 2 * (1 - _norm_cdf(abs(z)))
-    if relative < -0.05 and p < 0.05:
+    if relative is None:
+        status, passed, level = "无法判断（基线为 0）", False, "warning"
+    elif relative < -0.05 and p < alpha:
         status, passed, level = "未通过", False, "critical"
-    elif relative < 0 and p < 0.05:
+    elif relative < 0 and p < alpha:
         status, passed, level = "预警", True, "warning"
     else:
         status, passed, level = "通过", True, "good"
@@ -1272,28 +1319,41 @@ def _guardrail(
         "control": round(control, 4),
         "treatment": round(treatment, 4),
         "diff": round(diff, 4),
-        "relative": round(relative, 4),
+        "relative": round(relative, 4) if relative is not None else None,
         "p_value": round(p, 4),
+        "alpha": alpha,
         "status": status,
         "pass": passed,
         "level": level,
     }
 
 
-def _srm(n1: int, n2: int) -> dict[str, Any]:
-    """样本比例失衡检查（SRM）：卡方拟合优度，df=1。"""
+def _srm(
+    n1: int, n2: int, expected_ratio: dict[str, float] | None = None
+) -> dict[str, Any]:
+    """样本比例失衡检查（SRM）：按实验配置的分流比例做卡方拟合优度，df=1。"""
     total = n1 + n2
     if total == 0:
         return {"pass": False, "p_value": 0.0, "note": "无样本"}
-    expected = total / 2
-    chi2 = ((n1 - expected) ** 2 + (n2 - expected) ** 2) / expected
+    ratio = dict(expected_ratio or {"control": 0.5, "treatment": 0.5})
+    ratio_total = ratio.get("control", 0.5) + ratio.get("treatment", 0.5)
+    if ratio_total <= 0:
+        ratio = {"control": 0.5, "treatment": 0.5}
+        ratio_total = 1.0
+    expected_control = total * ratio.get("control", 0.5) / ratio_total
+    expected_treatment = total - expected_control
+    chi2 = 0.0
+    if expected_control > 0:
+        chi2 += (n1 - expected_control) ** 2 / expected_control
+    if expected_treatment > 0:
+        chi2 += (n2 - expected_treatment) ** 2 / expected_treatment
     p = 2 * (1 - _norm_cdf(math.sqrt(chi2)))
     return {
         "method": "卡方拟合优度检验（df=1）",
         "control": n1,
         "treatment": n2,
         "observed_ratio": round(n1 / total, 4),
-        "expected_ratio": 0.5,
+        "expected_ratio": round(expected_control / total, 4),
         "chi_square": round(chi2, 4),
         "p_value": round(p, 4),
         "pass": p >= 0.001,

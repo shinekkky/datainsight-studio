@@ -8,7 +8,11 @@ from typing import Any
 
 from backend.agents.sql_agent import SqlAgent
 from backend.tools.sql_executor import run_query
-from backend.validators.evidence_validator import EvidenceStore, EvidenceValidator
+from backend.validators.evidence_validator import (
+    EvidenceStore,
+    EvidenceValidator,
+    metric_for_field,
+)
 from backend.validators.result_validator import validate_rows
 from backend.validators.sql_validator import validate_sql
 from evaluation.scoring import check_case
@@ -40,6 +44,22 @@ def _first_numeric(rows: list[dict[str, Any]]) -> float | None:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 return float(value)
     return None
+
+
+def _metric_bound_value(
+    rows: list[dict[str, Any]], metric: str | None
+) -> tuple[str | None, float | None]:
+    """只对能证明字段语义的结果值声明 metric。
+
+    例如 metric=gmv 时优先取 gmv/total_gmv；若结果只有 relative_change、
+    share 等派生字段，则降级为无指标数值校验，而不是把派生值冒充 GMV 原值。
+    """
+    for row in rows:
+        for field, value in row.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if metric and metric_for_field(field, metric):
+                    return metric, float(value)
+    return None, _first_numeric(rows)
 
 
 def _rate(values: list[bool]) -> float:
@@ -98,17 +118,17 @@ def run_oracle_suite(limit: int | None = None) -> dict[str, Any]:
             )
 
         store = EvidenceStore()
+        evidence_metric, value = _metric_bound_value(rows, case.get("metric"))
         evidence = store.add(
             query=case["expected_sql"],
             rows=rows,
             result_summary=f"返回 {len(rows)} 行",
-            metric=case.get("metric"),
+            metric=evidence_metric,
         )
-        value = _first_numeric(rows)
         claim = EvidenceValidator(store).new_claim(
             f"{case['id']} 查询结果 {value}" if value is not None else f"{case['id']} 查询结果",
             evidence_ids=[evidence.evidence_id],
-            metric=case.get("metric"),
+            metric=evidence_metric,
             observed_value=value,
         )
         claim = EvidenceValidator(store).verify_claim(claim)

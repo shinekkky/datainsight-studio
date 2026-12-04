@@ -6,7 +6,7 @@
 ## 1. 审计基线
 
 - 基线测试：120 passed（改造前）。
-- 当前测试：263 passed（含新增 SQL 安全、指标语义、Evidence、A/B、Task/Trace/Telemetry、Data Loader 用例）。
+- 当前测试：317 passed（含新增 SQL 安全、指标语义、Evidence、结构化 Claim、A/B、Task/Trace/Telemetry、Data Loader 用例）。
 - 改造原则：保留现有架构与 API 主契约；修复真实缺陷；新增能力必须接入真实调用链；不以删除测试或放宽断言换取通过。
 
 ## 2. P0 修复
@@ -48,7 +48,7 @@
 - 四级状态：`evidence_matched / calculation_verified / claim_verified / needs_review`。
 - Evidence 带指标、时间范围、维度、过滤条件、数值样本；可序列化恢复。
 - 计算式限制长度、AST 节点数、括号深度、数值大小、乘方指数；拒绝 NaN / Infinity / 除零。
-- `claims_from_text` 只做启发式数字匹配，`verified` 恒为 0，不能当作结论准确率。
+- LLM 最终回答优先解析结构化 `claims`，引用当前任务真实 `EV-xxx`；解析失败/缺字段才回退 `claims_from_text` 启发式匹配，启发式 `verified` 恒为 0，不能当作结论准确率。
 - Trace 的 `agent_evidence` 持久化验证上下文，而不只是摘要。
 
 ### 2.6 报告
@@ -68,7 +68,7 @@
 - Task 只允许合法终态，重复 finish 不覆盖终态；长期 running 自动标记 timeout。
 - History 区分“没有结果”与“结果为空”，限制超大 result_json。
 - Telemetry 自动记录 task / SQL 生成 / 校验 / 执行 / 结果校验 / 报告 / 模型调用 / 反馈；
-  无样本指标返回 `null`，不伪装 0%。
+  无样本指标返回 `null`，不伪装 0%；同一 task 的重复 started/completed 事件按 task_id 去重。
 
 ## 4. 不能声称的能力
 
@@ -77,3 +77,16 @@
 - Evidence 校验只证明“结论与查询结果一致”，不证明业务因果。
 - Benchmark 60/60 是可靠性层接受期望 SQL，不代表任意问题的 NL2SQL 正确率。
 - LLM Agent 需要 API key；离线测试使用 fake client，未默认运行真实模型评测。
+
+
+## 5. 最终收尾（2026-12-03）
+
+- Evidence 增加 `schema_version` / `field_value_lists`；移除「字段匹配失败回退全量数字」通道；旧版证据只能 `needs_review`。
+- Claim 增加 `calculation_safe`；`calculation_verified` 必须完成数值复现；baseline 只能来自显式基线语义。
+- LLM Agent 最终回答支持结构化 `claims` 代码块，接入现有 `EvidenceValidator`；虚构/旧任务 Evidence、错误指标、缺失 metric、非法 JSON 均降级为 `needs_review`。
+- 指标绑定拆分为 `field_binding_status` / `formula_status` / `semantic_status`；新增 CTR 别名方向、AVG(行级比率)、整数除法、营收支付成功过滤检查。
+- SQL 执行新增参数绑定错误显式化、LIKE/GLOB 白名单、连接/进度处理器清理、并发与 CTE/视图边界测试。
+- Trace 证据保留 `schema_version` / `field_value_lists`；LLM 任务可通过 task_id 查询完整 Trace。
+- 成本记录新增 `usage_source` / `pricing_version` / `used_default_price`；报告新增 `cache_hit_rate`、真实/估算 usage 分组。
+- A/B 报告用户级分母包含未下单用户；退款/取消/支付失败统一口径；SRM 按配置分流比例；基线为 0 的相对提升返回不可计算。
+- **没有 CI 工作流**；317 项结果为本地 `pytest -q` 实测，不能写成 CI 通过。

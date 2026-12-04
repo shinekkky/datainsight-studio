@@ -92,6 +92,8 @@ class SQLValidationReport:
     metric: str | None = None
     metric_binding: dict[str, Any] | None = None
     metric_bindings: list[dict[str, Any]] = field(default_factory=list)
+    field_binding_status: str = "not_applicable"
+    formula_status: str = "not_applicable"
     semantic_status: str = "not_applicable"
 
     @property
@@ -115,6 +117,8 @@ class SQLValidationReport:
             "metric": self.metric,
             "metric_binding": self.metric_binding,
             "metric_bindings": self.metric_bindings,
+            "field_binding_status": self.field_binding_status,
+            "formula_status": self.formula_status,
             "semantic_status": self.semantic_status,
             "tables": self.tables,
             "issues": [i.to_dict() for i in self.issues],
@@ -443,6 +447,8 @@ def validate_sql(
             report.metric_bindings.append(payload)
             if index == 0:
                 report.metric_binding = payload
+                report.field_binding_status = binding.field_binding_status
+                report.formula_status = binding.formula_status
                 primary_status = binding.status
             if binding.status == "mismatch":
                 report.issues.append(

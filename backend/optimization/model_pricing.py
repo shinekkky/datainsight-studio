@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +97,10 @@ class PricingConfig:
                     return self.models[name]
         return self.default
 
+    @property
+    def pricing_version(self) -> str:
+        return self.effective_date or f"config:{Path(self.path).name}"
+
     def estimate(
         self,
         model: str | None,
@@ -110,8 +115,15 @@ class PricingConfig:
                 "currency": self.currency,
                 "price_source": "missing",
                 "demo": False,
+                "pricing_version": self.pricing_version,
+                "used_default_price": False,
                 "reason": f"模型 {model or '(unknown)'} 未配置价格",
             }
+        used_default = bool(
+            self.default is not None
+            and entry is self.default
+            and (not model or model not in self.models)
+        )
         cost = (
             input_tokens / 1_000_000 * float(entry.input)
             + output_tokens / 1_000_000 * float(entry.output)
@@ -124,13 +136,20 @@ class PricingConfig:
             "demo": entry.demo,
             "unit": self.unit,
             "effective_date": entry.effective_date or self.effective_date,
+            "pricing_version": self.pricing_version,
+            "used_default_price": used_default,
             "reason": "",
         }
 
 
 def _entry(data: dict[str, Any], effective_date: str | None) -> PriceEntry:
     def _num(value: Any) -> float | None:
-        return float(value) if isinstance(value, (int, float)) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            return None
+        return number
 
     return PriceEntry(
         input=_num(data.get("input")),

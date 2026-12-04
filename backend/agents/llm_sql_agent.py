@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import math
 import os
+import re
 import time
 from typing import Any
 
@@ -17,7 +20,12 @@ from backend.tools.sql_executor import (
     UnsafeQueryError,
     run_query,
 )
-from backend.validators.evidence_validator import EvidenceStore, EvidenceValidator
+from backend.validators.evidence_validator import (
+    Claim,
+    EvidenceStore,
+    EvidenceValidator,
+    summarize_claims,
+)
 from backend.validators.metric_bindings import primary_metric_for_question
 from backend.validators.result_validator import validate_rows
 from backend.validators.sql_validator import validate_sql
@@ -75,6 +83,18 @@ SYSTEM_PROMPT_TEMPLATE = """你是一个数据查询 SQL Agent。
 5. 上下文里给出了所有可用表的表名和列结构，SQL 里用上下文给出的表名。
 6. 回答中的每一个数字都必须来自 run_sql 的真实返回结果；不要估算、补全或使用记忆中的数字。
 7. 如果查询结果不足以支撑结论，明确说明「数据不足」，不要用推测代替数据。
+8. 最终回答末尾必须附带一个 ```claims 代码块，列出所有带数字的事实结论；系统会解析该块并从展示文本中移除。
+   每条事实结论至少给出 claim_text、evidence_ids、metric、observed_value；
+   有对比期时再给 baseline_value、calculation、time_range、dimensions、filters。
+   evidence_ids 只能使用工具结果中 [evidence_id=EV-xxx] 给出的当前任务 ID，禁止编造。
+9. 行动建议用 assertion_type="recommendation"，只绑定支持它的 evidence_ids；
+   建议不要求 metric/observed_value，也不要声称建议效果已经被证明。
+10. 没有足够证据的结论不要写入 claims；无法解析或无法验证的结论由系统标记为 needs_review。
+
+示例：
+```claims
+[{"claim_text":"上海 GMV 为 888260","evidence_ids":["EV-001"],"metric":"gmv","observed_value":888260,"assertion_type":"fact"}]
+```
 
 {context}"""
 
@@ -84,6 +104,187 @@ def _usage(u: Any) -> tuple[int, int, int]:
         getattr(u, "input_tokens", 0) or 0,
         getattr(u, "output_tokens", 0) or 0,
         getattr(u, "cache_read_input_tokens", 0) or 0,
+    )
+
+
+_CLAIMS_BLOCK_RE = re.compile(r"```claims\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+_JSON_BLOCK_RE = re.compile(r"```json\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+_MAX_STRUCTURED_CLAIMS = 50
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _optional_number(value: Any, field: str, issues: list[str]) -> float | None:
+    if value is None:
+        return None
+    if not _is_finite_number(value):
+        issues.append(f"结构化 Claim 字段 {field} 必须是有限数值")
+        return None
+    return float(value)
+
+
+def _extract_structured_claims(text: str) -> tuple[str, list[Any] | None, str | None]:
+    """提取 ```claims 代码块；没有代码块时返回 (原文, None, None)。
+
+    解析失败不抛出异常：返回去掉代码块后的文本 + 解析错误，由上层降级为
+    needs_review。只接受数组，或 {"claims": [...]} 对象。
+    """
+    raw = text or ""
+    block = None
+    for match in _CLAIMS_BLOCK_RE.finditer(raw):
+        block = match
+    if block is not None:
+        clean = _CLAIMS_BLOCK_RE.sub("", raw).strip()
+        try:
+            payload = json.loads(block.group(1).strip())
+        except (TypeError, ValueError) as exc:
+            return clean, None, f"claims 代码块不是合法 JSON：{exc}"
+        if isinstance(payload, dict):
+            payload = payload.get("claims")
+        if not isinstance(payload, list):
+            return clean, None, "claims 代码块必须是数组或 {\"claims\": [...]} 对象"
+        return clean, payload, None
+
+    # 兼容模型使用 ```json 包裹 {"claims": [...]} 的情况。
+    for match in _JSON_BLOCK_RE.finditer(raw):
+        try:
+            payload = json.loads(match.group(1).strip())
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("claims"), list):
+            clean = _JSON_BLOCK_RE.sub("", raw, count=1).strip()
+            return clean, payload["claims"], None
+    return raw, None, None
+
+
+def _claim_from_payload(
+    payload: Any, validator: EvidenceValidator
+) -> tuple[Claim | None, list[str]]:
+    issues: list[str] = []
+    if not isinstance(payload, dict):
+        return None, ["结构化 Claim 必须是对象"]
+    text = payload.get("claim_text") or payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        issues.append("结构化 Claim 缺少 claim_text")
+        text = str(text or "")[:500]
+    text = text[:2000]
+
+    assertion_type = payload.get("assertion_type") or "fact"
+    if assertion_type not in {"fact", "recommendation"}:
+        issues.append(f"未知 assertion_type：{assertion_type}")
+        assertion_type = "fact"
+
+    raw_ids = payload.get("evidence_ids") or []
+    if not isinstance(raw_ids, list) or not all(isinstance(eid, str) for eid in raw_ids):
+        issues.append("evidence_ids 必须是字符串数组")
+        evidence_ids: list[str] = []
+    else:
+        evidence_ids = list(raw_ids)
+
+    metric = payload.get("metric")
+    if metric is not None and (not isinstance(metric, str) or not metric.strip()):
+        issues.append("metric 必须是非空字符串")
+        metric = None
+    if assertion_type == "fact" and not metric:
+        issues.append("结构化事实结论缺少 metric")
+
+    observed = _optional_number(payload.get("observed_value"), "observed_value", issues)
+    baseline = _optional_number(payload.get("baseline_value"), "baseline_value", issues)
+    if assertion_type == "fact" and observed is None:
+        issues.append("结构化事实结论缺少 observed_value")
+
+    calculation = payload.get("calculation")
+    if calculation is not None and not isinstance(calculation, str):
+        issues.append("calculation 必须是字符串")
+        calculation = None
+
+    time_range = payload.get("time_range")
+    if time_range is not None and not isinstance(time_range, dict):
+        issues.append("time_range 必须是对象")
+        time_range = None
+
+    dimensions = payload.get("dimensions") or []
+    if not isinstance(dimensions, list) or not all(isinstance(d, str) for d in dimensions):
+        issues.append("dimensions 必须是字符串数组")
+        dimensions = []
+
+    filters = payload.get("filters") or {}
+    if not isinstance(filters, dict):
+        issues.append("filters 必须是对象")
+        filters = {}
+
+    allowed = payload.get("allowed_text_numbers") or []
+    if not isinstance(allowed, list) or not all(_is_finite_number(n) for n in allowed):
+        issues.append("allowed_text_numbers 必须是数值数组")
+        allowed = []
+
+    claim = validator.new_claim(
+        text,
+        evidence_ids=evidence_ids,
+        metric=metric,
+        observed_value=observed,
+        baseline_value=baseline,
+        calculation=calculation,
+        time_range=time_range,
+        dimensions=dimensions,
+        filters=filters,
+        assertion_type=assertion_type,
+        allowed_text_numbers=[float(n) for n in allowed],
+    )
+    return claim, issues
+
+
+def _verify_structured_claims(
+    payloads: list[Any], validator: EvidenceValidator
+) -> dict[str, Any]:
+    """把结构化 Claim 接入现有 EvidenceValidator，不另起一套验证系统。"""
+    claims: list[Claim] = []
+    claim_issues: list[list[str]] = []
+    parse_errors: list[str] = []
+    for index, payload in enumerate(payloads[:_MAX_STRUCTURED_CLAIMS], start=1):
+        claim, issues = _claim_from_payload(payload, validator)
+        if claim is None:
+            parse_errors.append(f"第 {index} 条：{'；'.join(issues)}")
+            continue
+        claims.append(claim)
+        claim_issues.append(issues)
+    if len(payloads) > _MAX_STRUCTURED_CLAIMS:
+        parse_errors.append(f"结构化 Claim 超过 {_MAX_STRUCTURED_CLAIMS} 条，已截断")
+
+    for claim in claims:
+        validator.verify_claim(claim)
+    for claim, issues in zip(claims, claim_issues):
+        if not issues:
+            continue
+        for issue in issues:
+            if issue not in claim.reasons:
+                claim.reasons.append(issue)
+        if claim.assertion_type == "fact":
+            claim.claim_verified = False
+            claim.verified = False
+            claim.status = "needs_review"
+            claim.calculation_verified = False
+
+    report = summarize_claims(claims)
+    report["method"] = "structured_claim"
+    if parse_errors:
+        report["parse_errors"] = parse_errors
+        report["passed"] = False
+    return report
+
+
+def _claim_summary_suffix(report: dict[str, Any]) -> str:
+    if report.get("parse_errors"):
+        return "\n\n可信度：结构化 Claim 解析失败，相关结论均按待复核处理。"
+    if not report.get("total"):
+        return ""
+    return (
+        f"\n\n可信度：已验证事实 {report.get('verified', 0)} 条，"
+        f"待复核 {report.get('unverified', 0)} 条；"
+        f"行动建议 {report.get('recommendation_total', 0)} 条"
+        "（仅表示有关联证据，不代表效果已验证）。"
     )
 
 
@@ -134,7 +335,8 @@ class LlmSqlAgent:
                 f"schema cache {'命中' if compression.schema_cache_hit else '未命中'}）"
             )
 
-        system_prompt = SYSTEM_PROMPT_TEMPLATE.format(context=context)
+        # 模板中包含 JSON 示例的花括号，不能用 str.format。
+        system_prompt = SYSTEM_PROMPT_TEMPLATE.replace("{context}", context)
         optimization: dict[str, Any] = {
             "strategy": "llm",
             "prompt_compression": compression.to_dict(),
@@ -375,11 +577,15 @@ class LlmSqlAgent:
                 )
 
                 if row_count:
-                    evidence_store.add(
+                    evidence = evidence_store.add(
                         query=sql,
                         rows=last_rows,
                         result_summary=f"返回 {row_count} 行",
                         metric=metric_key,
+                    )
+                    # 把当前任务的真实 Evidence ID 回喂模型，最终 Claim 只能引用它。
+                    result_str += (
+                        f"\n[evidence_id={evidence.evidence_id}; rows={row_count}]"
                     )
 
                 tool_results.append({"sql": sql, "result": result_str, "row_count": row_count})
@@ -404,23 +610,58 @@ class LlmSqlAgent:
                 getattr(b, "text", "") for b in response.content if getattr(b, "type", "") == "text"
             )
 
-        # ---- 证据校验 ----
+        # ---- 证据校验：优先结构化 Claim，缺失/损坏时降级启发式 ----
+        clean_text, structured_payloads, parse_error = _extract_structured_claims(final_text)
         with trace.stage(
             "evidence_validation", input_summary=f"{len(evidence_store)} 条查询证据"
         ) as st:
-            evidence_report = evidence_validator.claims_from_text(final_text, metric=metric_key)
+            if structured_payloads:
+                evidence_report = _verify_structured_claims(
+                    structured_payloads, evidence_validator
+                )
+            else:
+                evidence_report = evidence_validator.claims_from_text(
+                    clean_text, metric=metric_key
+                )
+                if structured_payloads is not None:
+                    # 模型给了空 claims 块：说明它没有提交可验证结论，回退启发式。
+                    evidence_report["method"] = "structured_claim_empty_fallback"
+                    evidence_report["parse_errors"] = [
+                        "claims 代码块为空，已回退启发式文本匹配"
+                    ]
+                    evidence_report["passed"] = False
+                elif parse_error:
+                    evidence_report["parse_errors"] = [parse_error]
+                    evidence_report["passed"] = False
             st.output(
+                f"method={evidence_report.get('method', 'unknown')}，"
                 f"conclusion {evidence_report['total']} 条，"
                 f"verified {evidence_report['verified']} 条，"
                 f"unverified {evidence_report['unverified']} 条"
+                + (
+                    f"，parse_errors={len(evidence_report.get('parse_errors') or [])}"
+                    if evidence_report.get("parse_errors")
+                    else ""
+                )
             )
         trace.record_node(
             "claim_validation",
-            status="success" if evidence_report.get("unverified") == 0 else "failed",
+            status=(
+                "success"
+                if evidence_report.get("unverified") == 0
+                and not evidence_report.get("parse_errors")
+                else "failed"
+            ),
             input_summary=f"{evidence_report.get('total', 0)} 条结论",
             output_summary=(
+                f"method={evidence_report.get('method', 'unknown')}，"
                 f"claim_verified={evidence_report.get('verified', 0)}，"
                 f"needs_review={evidence_report.get('unverified', 0)}"
+                + (
+                    f"，parse_errors={len(evidence_report.get('parse_errors') or [])}"
+                    if evidence_report.get("parse_errors")
+                    else ""
+                )
             ),
         )
         reliability["evidence"] = evidence_report
@@ -439,6 +680,7 @@ class LlmSqlAgent:
             status = "ok"
             error = None
 
+        answer_text = (clean_text or "").strip() + _claim_summary_suffix(evidence_report)
         trace.finish("success" if status == "ok" else status)
         return AgentResponse(
             question=question,
@@ -454,7 +696,7 @@ class LlmSqlAgent:
             sql=last_sql,
             rows=last_rows,
             truncated=last_truncated,
-            answer=final_text or "（agent 未给出文本回答）",
+            answer=answer_text.strip() or "（agent 未给出文本回答）",
             error=error,
             usage={
                 "input_tokens": total_input,
@@ -494,6 +736,7 @@ class LlmSqlAgent:
             or result_failed
             or truncated
             or evidence.get("unverified")
+            or evidence.get("parse_errors")
             or semantic_unknown
         ):
             reliability["overall"] = "needs_review"

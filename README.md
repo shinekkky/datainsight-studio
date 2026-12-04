@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/python-3.10+-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688)
 ![SQLite](https://img.shields.io/badge/DB-SQLite-003B57)
-![Tests](https://img.shields.io/badge/tests-263%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-317%20passed-brightgreen)
 ![Product](https://img.shields.io/badge/product-9%20pages%20%2F%204%20modules-0f8b8d)
 ![Eval](https://img.shields.io/badge/eval-v1%206%2F6%20%C2%B7%20benchmark%2060-6b4fbb)
 ![V2](https://img.shields.io/badge/V2-reliability%20%2F%20trace%20%2F%20cost%20%2F%20eval-0f8b8d)
@@ -101,8 +101,11 @@ DataInsight Studio 从一个 SQL Agent 项目出发，升级成一套**完整的
 | 模块 | 已实现 |
 |---|---|
 | **Agent 可靠性与可信度** | SQL 三层校验（只读/范围/口径）+ SQLite authorizer 执行层约束；指标语义按 SQLite 实际读取的表/列校验；结果质量校验；证据分级校验；执行状态机 |
+| **Evidence / Claim 可信度闭环** | Evidence 持久化字段语义（`schema_version` / `field_value_lists`）；observed 必须绑定 claim.metric 字段；baseline 只能来自显式基线字段；禁止无字段语义的全量数字回退；旧版证据只能 `needs_review` |
+| **指标语义三状态** | `field_binding_status` / `formula_status` / `semantic_status` 分离；CTR 方向、AVG(行级比率)、整数除法风险、营收支付成功过滤、预计算列来源未知均不冒充 verified |
+| **LLM 结构化 Claim** | 最终回答附 `claims` 代码块，引用当前任务真实 `EV-xxx`；接入现有 `EvidenceValidator`；事实/建议分开；虚构/旧任务 Evidence、缺失 metric、非法 JSON 一律 `needs_review` |
 | **执行链路可追溯** | `agent_traces / agent_trace_steps / agent_evidence` 三张表、task_id ↔ trace_id、失败节点留痕、证据上下文（指标/时间/维度/过滤）持久化、Trace 页面 |
-| **Token 成本优化** | 配置化价格、调用级成本记录、Prompt 压缩、上下文裁剪、Schema/Query 两级缓存、规则优先路由 |
+| **Token 成本优化** | 配置化价格、调用级成本记录、Prompt 压缩、上下文裁剪、Schema/Query 两级缓存、规则优先路由；`usage_source=api/estimated/missing` 与 `pricing_version` 可追溯 |
 | **Agent 效果评测** | 60 条 Benchmark（6 类 × 10）、五维评测、优化前后对照实验、故障检出 A/B |
 
 ### 核心用户流程
@@ -124,7 +127,7 @@ flowchart LR
 
 | 类别 | 内容 |
 |---|---|
-| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、263 项测试 |
+| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、结构化 Claim 校验、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、317 项测试 |
 | 🟡 Designed（设计完成，未实现） | **RBAC — Designed**、**Multi-tenancy — Designed**、**Audit logging — Designed**；三类角色与权限矩阵、假设画像、四模块信息架构 |
 | 🔴 Planned（规划） | 真实数据源连接、真实用户可用性测试、字段级权限 / 查询成本治理 / 数据库只读账号 |
 
@@ -220,6 +223,9 @@ LLM_MODEL=模型名              # 可选
 
 | 文档 | 内容 |
 |---|---|
+| [FINAL_AUDIT_BASELINE.md](FINAL_AUDIT_BASELINE.md) | ★ 2026-12 最终收尾：修改前基线（分支、依赖、263 tests） |
+| [FINAL_AUDIT_REPORT.md](FINAL_AUDIT_REPORT.md) | ★ 2026-12 最终收尾：逐模块问题、修复状态与证据 |
+| [FINAL_TEST_REPORT.md](FINAL_TEST_REPORT.md) | ★ 2026-12 最终收尾：基线 / 最终 / 新增 / 回归测试结果 |
 | [docs/technical/engineering_hardening.md](docs/technical/engineering_hardening.md) | ★ 2026-12：P0 修复、链路贯通、测试与边界 |
 | [docs/technical/agent_reliability.md](docs/technical/agent_reliability.md) | ★ V2：SQL 三层校验、结果校验、证据校验、执行状态机 |
 | [docs/technical/agent_trace.md](docs/technical/agent_trace.md) | ★ V2：Trace 数据模型、任务关联、失败追踪、Trace 页面 |
@@ -562,7 +568,7 @@ docs/
 ├── PRODUCT_EVALUATION.md
 ├── METRICS.md
 └── interview.md
-tests/                         # 263 个测试
+tests/                         # 317 个测试
 main.py                        # uvicorn 入口（端口 8020）
 ```
 
@@ -572,7 +578,7 @@ main.py                        # uvicorn 入口（端口 8020）
 
 ```bash
 pytest -q
-# 263 passed
+# 317 passed
 ```
 
 覆盖：
@@ -589,11 +595,16 @@ pytest -q
 - 数据上传与动态 schema
 - **可靠性层**：指标语义（别名伪装 / 比率分子分母 / 公式方向）、结果区间 / NaN / 截断 / 空漏斗 / 缺失统计量
 - **Evidence**：指标 / 时间 / 维度上下文、observed / baseline 复核、计算表达式限制、序列化恢复、启发式抽取不冒充 verified
-- **Trace**：步骤与证据落库、证据上下文、失败节点、任务关联、报告证据链、持久化失败可观测
-- **成本与缓存**：价格配置、成本聚合、缓存失效、上下文裁剪、规则路由
+- **Evidence 反例**：GMV 与 user_count 同值不误匹配、GMV 不做 ×100/÷100、baseline 必须有基线语义、旧版证据不冒充可信、重复 Evidence ID 拒绝覆盖、非法结构拒绝
+- **结构化 Claim**：真实 Evidence ID 可验证、虚构 ID / 错误指标 / 缺时间范围 / 缺 metric 不通过、非法 JSON 不崩溃、建议只标记证据关联
+- **指标语义**：字段绑定 / 公式 / 语义三状态分离、CTR 别名方向、AVG(行级比率)、整数除法风险、营收支付成功过滤、未知指标传递
+- **SQL 安全**：CTE / 视图 / 内部表 / 参数绑定 / 函数白名单 / 超时清理 / 连接关闭 / 并发隔离
+- **Trace**：步骤与证据落库、证据上下文与 `schema_version` / `field_value_lists`、LLM task↔trace、失败节点、报告证据链、持久化失败可观测
+- **成本与缓存**：真实 vs 估算 usage、pricing_version、缓存键含参数、缓存失效、上下文裁剪、规则路由
+- **A/B**：未下单用户分母、退款/取消/支付失败、配置化 SRM、基线为 0 的相对提升、重复分流用户、alpha 贯穿护栏
 - **Benchmark 60**：60 条期望 SQL、可靠性层 60/60、故障检出 A/B、误报 0
 
-测试使用 `DI_DB_PATH` 指向临时库，不会污染开发库与评测工作台。
+测试使用 `DI_DB_PATH` 指向临时库，不会污染开发库与评测工作台。**当前仓库没有 CI 工作流**，以上为本地 `pytest -q` 结果；不得把静态徽章当作 CI 状态。
 
 ---
 
@@ -610,13 +621,16 @@ pytest -q
 - 可用性测试方案已完成；已执行**模拟用户场景走查**（Scenario Walkthrough：开发者按预设脚本操作，见 [docs/product/scenario_walkthrough.md](docs/product/scenario_walkthrough.md)），但**尚未招募真实用户执行可用性测试**，文档中不报告虚构用户数据。
 - RBAC / 多租户 / 审计日志目前只有设计文档（**Designed**），代码与数据模型尚未实现；详见 [docs/technical/](docs/technical/)。
 - SQL 安全：当前执行层使用 **SQLite authorizer** 强制只读（拒绝写入 / DDL / ATTACH / PRAGMA / 内部系统表），前置再有表授权、关键字、单语句与指标口径校验，并带超时和行数上限。它仍不是生产级安全体系：没有字段级权限、行级权限、查询成本治理，也不能替代数据库只读账号；这些在 Planned 中。
-- Evidence 校验区分 `evidence_matched / calculation_verified / claim_verified / needs_review`。自然语言回答的启发式数字抽取只做兜底，`verified` 恒为 0，不会把「数字碰巧相同」称为结论准确率。
-- A/B 实验以 `experiment_assignments` 的全部随机分流用户为分母（含未下单用户）；演示数据在当前样本下主指标提升不显著，因此决策为「继续观测」，这是统计结论而非功能故障。真实实验还需检查曝光口径、埋点漏报与多重比较。
+- Evidence 校验区分 `evidence_matched / calculation_verified / claim_verified / needs_review`。LLM Agent 优先解析最终回答中的结构化 `claims` 代码块，并只允许引用当前任务的 `EV-xxx`；结构化解析失败时回退启发式数字抽取，启发式 `verified` 恒为 0，不会把「数字碰巧相同」称为结论准确率。旧版 Evidence（无 `schema_version` / 字段语义）只能 `needs_review`。
+- 指标语义拆成 `field_binding_status / formula_status / semantic_status`。字段绑定通过不等于公式正确；无法确认公式时返回 `unknown`，不冒充 `verified`。当前公式校验是轻量文本级规则，不是完整 SQL AST / 指标编译器。
+- A/B 实验以 `experiment_assignments` 的全部随机分流用户为分母（含未下单用户）；退款按 `refund_amount` 扣减，取消/支付失败订单不计成交；SRM 按实验配置的分流比例判断。演示数据在当前样本下主指标提升不显著，因此决策为「继续观测」，这是统计结论而非功能故障。真实实验还需检查曝光口径、埋点漏报与多重比较。
 - 报告生成状态（`generation_status`）与证据状态（`evidence_status`）分开返回；证据校验失败的结论标记为 `needs_review`，不会伪装成全部可信。
+- **当前没有 GitHub Actions / 其他 CI 配置**；README 的测试徽章是静态数字，不是 CI 实时状态。最终验收以本地 `pytest -q` 结果为准。
 - 指标目录中的 `change_history` 是静态登记记录，不是从版本库生成的真实变更历史。
-- V2 成本数字使用 `config/model_pricing.json` 的**演示价格**；没有真实供应商账单，不能证明真实费用下降。
-- Prompt 压缩的 token 节省为字符估算，不是 tokenizer 实测；压缩可能丢掉问题未提及但实际需要的表，压缩器会返回 `dropped_tables` 供人工检查。
-- 证据校验只证明「结论与查询结果一致」，不证明业务因果；LLM 自由文本结论采用启发式抽取，可能漏检。
+- V2 成本数字使用 `config/model_pricing.json` 的**演示价格**；没有真实供应商账单，不能证明真实费用下降。每条调用记录 `usage_source`（`api` 真实返回 / `estimated` 字符估算 / `missing` 未取得）与 `pricing_version`；未知模型若走配置的 `default` 价格，会标记 `used_default_price`，不当作模型专属报价。
+- Prompt 压缩的 token 节省为字符估算，不是 tokenizer 实测；压缩可能丢掉问题未提及但实际需要的表，压缩器会返回 `dropped_tables` 供人工检查。缓存命中率（`cache_hit_rate`）与 Prompt 压缩估算分开统计，不混成「模型 token 下降」。
+- Query Cache 键包含 SQL 与参数，并在读取时校验数据版本指纹；当前没有多租户/用户隔离，未来接入真实多租户时必须把租户信息加入缓存键。
+- 证据校验只证明「结论与查询结果一致」，不证明业务因果；LLM 结构化 Claim 解析失败时会回退启发式抽取，启发式可能漏检且永远不会标为 verified。
 - 60 条 Benchmark 中 LLM 模式未默认全量运行（按条计费）；仓库内结果不代表 LLM 在全部 60 条上的表现。
 - 本期未做登录、权限、多租户、审计。
 - 演示环境埋点样本小，指标仅用于验证链路。
@@ -634,4 +648,4 @@ pytest -q
 6. 权限、多租户、审计与 SQL AST 安全加固；把统一任务号接入权限与租户过滤。
 7. 统计方法扩展：CUPED、分层抽样、多重比较校正。
 8. 配置真实模型价格，跑完整 60 条 LLM A/B，用真实 token / 账单替换当前估算。
-9. 把证据校验扩展到 LLM 结构化 `submit_analysis` 工具，减少启发式抽取漏检。
+9. 将当前 `claims` 代码块升级为 tool_use 结构化提交，并在 Evidence 中补齐 SQL 时间范围/维度元数据，减少对启发式兜底的依赖。

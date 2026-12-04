@@ -362,6 +362,7 @@ def _validate_report_evidence(
 
     cur = float(anomaly.get("current_period", {}).get("total") or 0)
     base = float(anomaly.get("baseline_period", {}).get("total") or 0)
+    change_abs = float((anomaly.get("change") or {}).get("absolute") or 0)
     metric = anomaly.get("metric")
     time_range = {
         "current": anomaly.get("current_period"),
@@ -369,7 +370,8 @@ def _validate_report_evidence(
     }
     driver_ev = store.add(
         query="daily_metrics 当前期 vs 基线期聚合（按城市×品类）",
-        rows=[{"current": cur, "baseline": base, "change": cur - base}],
+        # 字段名直接使用指标名，避免把 current/baseline 这类展示标签当作指标字段。
+        rows=[{metric: cur, "baseline": base, "change": cur - base}],
         observed_value=cur,
         baseline_value=base,
         result_summary=f"当前期 {cur:,.0f} / 基线期 {base:,.0f}",
@@ -381,7 +383,7 @@ def _validate_report_evidence(
         query="城市×品类贡献度拆解",
         rows=top_drivers,
         result_summary=f"{len(top_drivers)} 个主要驱动维度",
-        metric=metric,
+        metric="gmv_change",
         time_range=time_range,
     )
     funnel_ev = store.add(
@@ -394,13 +396,13 @@ def _validate_report_evidence(
         query="用户 GMV 分层",
         rows=list(users.get("segments") or []),
         result_summary="用户分层与 GMV 占比",
-        metric="gmv",
+        metric="gmv_share",
     )
     shop_ev = store.add(
         query="商家 GMV 集中度（帕累托）",
         rows=[shops.get("pareto") or {}],
         result_summary="前 20% 商家 GMV 占比",
-        metric="gmv",
+        metric="gmv_share",
     )
     lift_rel = float((experiment.get("lift") or {}).get("relative") or 0)
     p_value = experiment.get("statistical_test", {}).get("p_value")
@@ -430,11 +432,13 @@ def _validate_report_evidence(
         claims.append(
             validator.new_claim(
                 anomaly.get("evidence") or "主要驱动维度",
-                # 文本里既有总变化额，也有各驱动维度金额；两处证据都需要绑定。
-                evidence_ids=[driver_detail_ev.evidence_id, driver_ev.evidence_id],
-                metric=metric,
+                # 该结论的 observed 是驱动维度变化额，绑定 gmv_change 证据；
+                # 文本中的整体变化额作为已由 driver_ev 计算出的定义性数字。
+                evidence_ids=[driver_detail_ev.evidence_id],
+                metric="gmv_change",
                 observed_value=float(driver.get("change") or 0),
                 time_range=time_range,
+                allowed_text_numbers=[abs(float(change_abs))],
             )
         )
 
@@ -460,7 +464,7 @@ def _validate_report_evidence(
                 f"{top.get('tier')}用户（{top.get('user_count')} 人）贡献 "
                 f"{share * 100:.1f}% 的 GMV",
                 evidence_ids=[user_ev.evidence_id],
-                metric="gmv",
+                metric="gmv_share",
                 observed_value=share,
             )
         )
@@ -471,7 +475,7 @@ def _validate_report_evidence(
             validator.new_claim(
                 f"前 20% 商家贡献 {pareto * 100:.1f}% 的 GMV",
                 evidence_ids=[shop_ev.evidence_id],
-                metric="gmv",
+                metric="gmv_share",
                 observed_value=pareto,
                 allowed_text_numbers=[20.0],
             )

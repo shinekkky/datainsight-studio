@@ -38,6 +38,71 @@ _MAX_AST_NODES = 50
 _MAX_ABS_NUMBER = 1e12
 _MAX_EXPONENT = 64
 _MAX_SERIALIZED_NUMBERS = 500
+_EVIDENCE_SCHEMA_VERSION = 2
+
+# 指标 → 允许绑定 observed_value 的字段名。
+# 未登记的指标不能靠「任意字段数字相同」通过，必须显式补规则。
+_METRIC_FIELD_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "gmv": ("gmv", "total_gmv", "cumulative_gmv", "total_amount", "pay_amount", "amount"),
+    "orders": ("orders", "total_orders", "order_id", "order_count"),
+    "clicks": ("clicks", "total_clicks"),
+    "impressions": ("impressions", "total_impressions"),
+    "ctr": ("ctr", "rate"),
+    "order_cvr": ("order_cvr", "cvr", "rate"),
+    "aov": ("aov",),
+    "arpu": ("arpu",),
+    "active_users": ("active_users", "user_count", "users"),
+    "repurchase_rate": ("repurchase_rate",),
+    "retention": ("retention", "d1_retention", "rate"),
+    "revenue": ("revenue", "pay_amount", "total_amount"),
+    "ab_lift": ("lift_relative", "relative", "lift"),
+    "ab_p_value": ("p_value", "pvalue"),
+    "shop_pareto": ("top20_share", "top_20pct_shop_share", "pareto"),
+    # 报告里的派生指标：字段名必须显式对应，不能退回全量数字匹配。
+    "gmv_change": ("change", "gmv_change", "delta"),
+    "gmv_share": ("gmv_share", "share", "top20_share", "top_20pct_shop_share"),
+    "funnel": ("rate_from_prev", "rate", "conversion_rate"),
+}
+
+
+def metric_for_field(field: str, preferred: str | None = None) -> str | None:
+    """返回字段可合法绑定的指标名；无法证明时返回 None。
+
+    只接受 preferred 指标登记的字段，避免把 relative_change、share 等
+    派生字段重新冒充成 GMV 原值。评测/Agent 可用它在缺失语义时降级。
+    """
+    if preferred and field in _METRIC_FIELD_CANDIDATES.get(preferred, ()):
+        return preferred
+    return None
+
+# 只有比率类指标允许 0-1 与 0-100 两种展示口径互换。
+_RATIO_METRICS = frozenset(
+    {"ctr", "order_cvr", "repurchase_rate", "retention", "ab_lift", "gmv_share", "funnel"}
+)
+
+# baseline 只能来自显式的基线字段；不能拿同一条证据的 gmv 字段再当 baseline。
+_BASELINE_FIELD_NAMES = frozenset(
+    {"baseline", "baseline_value", "base", "previous", "prev", "prior", "last"}
+)
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _optional_float_strict(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    _require(_is_number(value), f"{field_name} 必须是有限数值")
+    return float(value)
+
+
+def _string_field(value: Any, field_name: str) -> str:
+    if value is None:
+        return ""
+    _require(isinstance(value, str), f"{field_name} 必须是字符串")
+    return value
 
 
 @dataclass
@@ -50,17 +115,30 @@ class Evidence:
     baseline_value: float | None = None
     row_count: int = 0
     numbers: list[float] = field(default_factory=list)
-    # 字段名 → 数值，保留数值的字段语义（5.1）。
+    # 字段名 → 数值，保留数值的字段语义（5.1）。多行结果保留最后一个值，
+    # 完整值列表见 field_value_lists；验证时两者都会检查。
     field_values: dict[str, float] = field(default_factory=dict)
+    field_value_lists: dict[str, list[float]] = field(default_factory=dict)
     step_id: int | None = None
     metric: str | None = None
     time_range: dict[str, Any] | None = None
     dimensions: list[str] = field(default_factory=list)
     filters: dict[str, Any] = field(default_factory=dict)
+    schema_version: int = _EVIDENCE_SCHEMA_VERSION
+    # 旧版持久化数据没有 schema_version，缺少可证明的字段语义。
+    legacy: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        serialized_lists: dict[str, list[float]] = {}
+        remaining = _MAX_SERIALIZED_NUMBERS
+        for key, values in self.field_value_lists.items():
+            if remaining <= 0:
+                break
+            serialized_lists[str(key)] = values[:remaining]
+            remaining -= len(serialized_lists[str(key)])
         return {
             "evidence_id": self.evidence_id,
+            "schema_version": self.schema_version,
             "query": self.query,
             "query_hash": self.query_hash,
             "result_summary": self.result_summary,
@@ -74,31 +152,115 @@ class Evidence:
             "filters": self.filters,
             # 保留字段→数值映射，验证时可以按字段精确匹配而不是全局数字搜索。
             "field_values": dict(list(self.field_values.items())[:_MAX_SERIALIZED_NUMBERS]),
-            # numbers 保留作为兼容；不是强验证依据。
+            "field_value_lists": serialized_lists,
+            # numbers 保留作为兼容与文本解释；不是强验证依据。
             "numbers": self.numbers[:_MAX_SERIALIZED_NUMBERS],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Evidence":
-        raw_field_values = data.get("field_values") or {}
-        field_values = {
-            str(k): float(v) for k, v in raw_field_values.items() if _is_number(v)
-        }
+        _require(isinstance(data, dict), "Evidence 必须是对象")
+        evidence_id = data.get("evidence_id")
+        _require(isinstance(evidence_id, str) and bool(evidence_id.strip()), "evidence_id 不能为空")
+
+        raw_version = data.get("schema_version")
+        if raw_version is None:
+            raw_version = 1
+        _require(
+            isinstance(raw_version, int) and not isinstance(raw_version, bool),
+            "schema_version 必须是整数",
+        )
+        schema_version = int(raw_version)
+        legacy = schema_version < _EVIDENCE_SCHEMA_VERSION
+
+        raw_field_values = data.get("field_values")
+        if raw_field_values is None:
+            raw_field_values = {}
+        _require(isinstance(raw_field_values, dict), "field_values 必须是对象")
+        field_values: dict[str, float] = {}
+        for key, value in raw_field_values.items():
+            _require(isinstance(key, str), "field_values 的键必须是字符串")
+            _require(_is_number(value), f"field_values.{key} 必须是有限数值")
+            field_values[key] = float(value)
+
+        raw_lists = data.get("field_value_lists")
+        if raw_lists is None:
+            raw_lists = {key: [value] for key, value in field_values.items()}
+        _require(isinstance(raw_lists, dict), "field_value_lists 必须是对象")
+        field_value_lists: dict[str, list[float]] = {}
+        for key, values in raw_lists.items():
+            _require(isinstance(key, str), "field_value_lists 的键必须是字符串")
+            _require(isinstance(values, list), f"field_value_lists.{key} 必须是数组")
+            cleaned: list[float] = []
+            for value in values:
+                _require(_is_number(value), f"field_value_lists.{key} 必须只包含有限数值")
+                cleaned.append(float(value))
+            field_value_lists[key] = cleaned
+        # 新格式如果只写了 field_values，仍可从标量恢复出单元素列表。
+        for key, value in field_values.items():
+            field_value_lists.setdefault(key, [value])
+
+        raw_numbers = data.get("numbers")
+        if raw_numbers is None:
+            raw_numbers = []
+        _require(isinstance(raw_numbers, list), "numbers 必须是数组")
+        numbers: list[float] = []
+        for value in raw_numbers:
+            _require(_is_number(value), "numbers 必须只包含有限数值")
+            numbers.append(float(value))
+
+        row_count = data.get("row_count")
+        if row_count is None:
+            row_count = 0
+        _require(
+            isinstance(row_count, int) and not isinstance(row_count, bool) and row_count >= 0,
+            "row_count 必须是非负整数",
+        )
+
+        step_id = data.get("step_id")
+        _require(
+            step_id is None
+            or (isinstance(step_id, int) and not isinstance(step_id, bool)),
+            "step_id 必须是整数或空",
+        )
+
+        dimensions = data.get("dimensions")
+        if dimensions is None:
+            dimensions = []
+        _require(
+            isinstance(dimensions, list) and all(isinstance(d, str) for d in dimensions),
+            "dimensions 必须是字符串数组",
+        )
+
+        filters = data.get("filters")
+        if filters is None:
+            filters = {}
+        _require(isinstance(filters, dict), "filters 必须是对象")
+
+        time_range = data.get("time_range")
+        _require(time_range is None or isinstance(time_range, dict), "time_range 必须是对象或空")
+
+        metric = data.get("metric")
+        _require(metric is None or isinstance(metric, str), "metric 必须是字符串或空")
+
         return cls(
-            evidence_id=str(data.get("evidence_id") or ""),
-            query=str(data.get("query") or ""),
-            query_hash=str(data.get("query_hash") or ""),
-            result_summary=str(data.get("result_summary") or ""),
-            observed_value=_optional_float(data.get("observed_value")),
-            baseline_value=_optional_float(data.get("baseline_value")),
-            row_count=int(data.get("row_count") or 0),
-            numbers=[float(n) for n in (data.get("numbers") or []) if _is_number(n)],
+            evidence_id=evidence_id,
+            query=_string_field(data.get("query"), "query"),
+            query_hash=_string_field(data.get("query_hash"), "query_hash"),
+            result_summary=_string_field(data.get("result_summary"), "result_summary"),
+            observed_value=_optional_float_strict(data.get("observed_value"), "observed_value"),
+            baseline_value=_optional_float_strict(data.get("baseline_value"), "baseline_value"),
+            row_count=row_count,
+            numbers=numbers,
             field_values=field_values,
-            step_id=data.get("step_id"),
-            metric=data.get("metric"),
-            time_range=data.get("time_range"),
-            dimensions=list(data.get("dimensions") or []),
-            filters=dict(data.get("filters") or {}),
+            field_value_lists=field_value_lists,
+            step_id=step_id,
+            metric=metric,
+            time_range=time_range,
+            dimensions=list(dimensions),
+            filters=dict(filters),
+            schema_version=schema_version,
+            legacy=legacy,
         )
 
 
@@ -120,6 +282,8 @@ class Claim:
     verified: bool = False  # 兼容字段，等于 claim_verified
     evidence_linked: bool = False  # 绑定证据是否真实存在（不等同于建议被证明）
     evidence_matched: bool = False
+    # 语法安全只说明表达式可执行；calculation_verified 才表示数值关系复现。
+    calculation_safe: bool | None = None
     calculation_verified: bool | None = None
     claim_verified: bool = False
     status: str = "needs_review"  # verified | needs_review | recommendation_supported
@@ -142,6 +306,7 @@ class Claim:
             "verified": self.verified,
             "evidence_linked": self.evidence_linked,
             "evidence_matched": self.evidence_matched,
+            "calculation_safe": self.calculation_safe,
             "calculation_verified": self.calculation_verified,
             "claim_verified": self.claim_verified,
             "status": self.status,
@@ -171,10 +336,13 @@ class EvidenceStore:
         filters: dict[str, Any] | None = None,
     ) -> Evidence:
         eid = evidence_id or f"EV-{len(self._items) + 1:03d}"
+        if eid in self._items:
+            raise ValueError(f"Evidence ID 重复：{eid}（同一任务内不允许静默覆盖）")
         # 保留字段→数值的映射，而不是把所有数字压平成一个列表。
         # numbers 仍保留作为兼容（向后序列化），但强验证使用 field_values。
         numbers: list[float] = []
         field_values: dict[str, float] = {}
+        field_value_lists: dict[str, list[float]] = {}
         for row in rows or []:
             for key, value in row.items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -182,7 +350,9 @@ class EvidenceStore:
                     if math.isfinite(number):
                         numbers.append(number)
                         # 记录字段名→数值，用于精确匹配而非全局数字搜索。
-                        field_values[str(key)] = number
+                        field_name = str(key)
+                        field_values[field_name] = number
+                        field_value_lists.setdefault(field_name, []).append(number)
         evidence = Evidence(
             evidence_id=eid,
             query=query,
@@ -193,6 +363,7 @@ class EvidenceStore:
             row_count=len(rows or []),
             numbers=numbers,
             field_values=field_values,
+            field_value_lists=field_value_lists,
             step_id=step_id,
             metric=metric,
             time_range=time_range,
@@ -216,11 +387,19 @@ class EvidenceStore:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "EvidenceStore":
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError("EvidenceStore 必须是对象")
+        items = data.get("items") or []
+        if not isinstance(items, list):
+            raise ValueError("EvidenceStore.items 必须是数组")
         store = cls()
-        for item in (data or {}).get("items") or []:
+        for item in items:
             evidence = Evidence.from_dict(item)
-            if evidence.evidence_id:
-                store._items[evidence.evidence_id] = evidence
+            if evidence.evidence_id in store._items:
+                raise ValueError(f"Evidence ID 重复：{evidence.evidence_id}")
+            store._items[evidence.evidence_id] = evidence
         return store
 
 
@@ -334,68 +513,86 @@ def _direction_ok(text: str, actual_pct: float) -> bool:
     return True
 
 
-def _matches_evidence(
-    value: float, numbers: list[float], *, rel_tol: float = 1e-4, abs_tol: float = 0.01
-) -> bool:
-    """检查数值是否出现在证据的数值集合中。
+def _metric_field_semantics_known(metric: str | None) -> bool:
+    """指标是否登记了可用于 Evidence 数值绑定的字段语义。"""
+    return metric is None or metric in _METRIC_FIELD_CANDIDATES
 
-    单位转换严格化（5.5）：只尝试原始值和百分数/小数互换（×100 / ÷100），
-    不再对任意数值做宽泛匹配。比率指标内部用 0-1，展示用 0-100，
-    两种口径都应能匹配，但货币、人数等不做单位转换。
+
+def _field_value_series(evidence: Evidence, field: str) -> list[float]:
+    values = evidence.field_value_lists.get(field)
+    if values:
+        return list(values)
+    scalar = evidence.field_values.get(field)
+    return [scalar] if scalar is not None else []
+
+
+def _matches_evidence(
+    value: float, numbers: list[float], *, metric: str | None = None
+) -> bool:
+    """检查数值是否出现在一组「同指标」数值中。
+
+    只有比率类指标允许 0-1 与 0-100 互换；GMV、订单数等不做单位换算。
     """
     if not math.isfinite(value):
         return False
+    allow_percent_conversion = (metric or "") in _RATIO_METRICS
     for candidate in (value, value / 100.0, value * 100.0):
-        if any(_close(candidate, n, rel_tol=rel_tol, abs_tol=abs_tol) for n in numbers):
+        if candidate != value and not allow_percent_conversion:
+            continue
+        if any(_close(candidate, n, rel_tol=1e-4, abs_tol=0.01) for n in numbers):
             return True
     return False
 
 
-def _matches_evidence_fields(
-    value: float, field_values: dict[str, float], metric: str | None
-) -> bool:
+def _matches_evidence_fields(value: float, evidence: Evidence, metric: str | None) -> bool:
     """按字段名精确匹配数值，避免不同字段的相同数字误匹配（5.1）。
 
-    如果指标有已知的字段名（如 gmv 对应 gmv/total_amount），只在这些字段中匹配。
-    没有已知字段名时退回到所有字段值。
+    - claim 声明了指标：只在该指标登记的字段中匹配；
+    - claim 未声明指标：只做字段值存在性匹配（兼容旧调用）；
+    - 未登记指标：不猜测字段，直接判定无法语义匹配。
     """
-    if not math.isfinite(value) or not field_values:
+    if not math.isfinite(value):
         return False
-    # 指标→候选字段名映射
-    metric_fields: dict[str, tuple[str, ...]] = {
-        "gmv": ("gmv", "total_amount", "pay_amount", "amount", "current", "change"),
-        "orders": ("orders", "order_id", "order_count"),
-        "clicks": ("clicks",),
-        "impressions": ("impressions",),
-        "ctr": ("ctr", "rate"),
-        "aov": ("aov",),
-        "arpu": ("arpu",),
-        "ab_lift": ("lift_relative", "relative", "lift"),
-        "revenue": ("revenue", "pay_amount", "total_amount"),
-    }
-    candidates = metric_fields.get(metric or "", None)
-    # 只有比率类指标才允许百分数/小数互换（5.5）。
-    # 货币、人数等指标不做 ×100/÷100，避免不同单位误匹配。
-    ratio_metrics = {"ctr", "order_cvr", "repurchase_rate", "retention", "ab_lift"}
-    allow_percent_conversion = (metric or "") in ratio_metrics
-    if candidates:
-        for field in candidates:
-            fv = field_values.get(field)
-            if fv is not None and _close(value, fv, rel_tol=1e-4, abs_tol=0.01):
+    if evidence.legacy:
+        return False
+    if metric is not None and metric not in _METRIC_FIELD_CANDIDATES:
+        return False
+    candidates = _METRIC_FIELD_CANDIDATES.get(metric or "")
+    fields = candidates if candidates else (
+        set(evidence.field_value_lists) | set(evidence.field_values)
+    )
+    allow_percent_conversion = (metric or "") in _RATIO_METRICS
+    for field in fields:
+        for field_value in _field_value_series(evidence, field):
+            if _close(value, field_value, rel_tol=1e-4, abs_tol=0.01):
                 return True
-        if allow_percent_conversion:
-            for field in candidates:
-                fv = field_values.get(field)
-                if fv is not None:
-                    if _close(value, fv / 100.0, rel_tol=1e-4, abs_tol=0.01) or _close(
-                        value, fv * 100.0, rel_tol=1e-4, abs_tol=0.01
-                    ):
-                        return True
+            if allow_percent_conversion and (
+                _close(value, field_value / 100.0, rel_tol=1e-4, abs_tol=0.01)
+                or _close(value, field_value * 100.0, rel_tol=1e-4, abs_tol=0.01)
+            ):
+                return True
+    return False
+
+
+def _matches_baseline_fields(value: float, evidence: Evidence, metric: str | None) -> bool:
+    """baseline 只能来自显式的基线字段，不能复用 observed 的指标字段。"""
+    if not math.isfinite(value) or evidence.legacy:
         return False
-    # 无已知字段名：检查所有字段值
-    for fv in field_values.values():
-        if _close(value, fv, rel_tol=1e-4, abs_tol=0.01):
-            return True
+    field_names = {
+        name
+        for name in (set(evidence.field_value_lists) | set(evidence.field_values))
+        if name.lower() in _BASELINE_FIELD_NAMES
+    }
+    allow_percent_conversion = (metric or "") in _RATIO_METRICS
+    for field in field_names:
+        for field_value in _field_value_series(evidence, field):
+            if _close(value, field_value, rel_tol=1e-4, abs_tol=0.01):
+                return True
+            if allow_percent_conversion and (
+                _close(value, field_value / 100.0, rel_tol=1e-4, abs_tol=0.01)
+                or _close(value, field_value * 100.0, rel_tol=1e-4, abs_tol=0.01)
+            ):
+                return True
     return False
 
 
@@ -406,6 +603,7 @@ def _unexplained_text_numbers(
     baseline: float | None,
     computed_pct: float | None,
     evidence_numbers: list[float],
+    ratio_metric: bool = False,
 ) -> list[float]:
     """找出文本中无法由 observed/baseline/证据/系统计算解释的显著数字。
 
@@ -441,8 +639,8 @@ def _unexplained_text_numbers(
     for number in numbers:
         if any(_close(number, v, rel_tol=1e-3, abs_tol=0.5) for v in allowed):
             continue
-        # 比率类百分数/小数互换
-        if any(
+        # 只有比率类指标才允许百分数/小数互换。
+        if ratio_metric and any(
             _close(number, v / 100.0, rel_tol=1e-3, abs_tol=0.5)
             or _close(number, v * 100.0, rel_tol=1e-3, abs_tol=0.5)
             for v in allowed
@@ -547,6 +745,7 @@ class EvidenceValidator:
         reasons: list[str] = []
         claim.evidence_matched = False
         claim.evidence_linked = False
+        claim.calculation_safe = None
         claim.calculation_verified = None
         claim.claim_verified = False
         claim.status = "needs_review"
@@ -579,85 +778,105 @@ class EvidenceValidator:
         # 上下文校验（5.2）：claim 声明上下文时，evidence 必须有对应信息。
         context_ok = True
         for ev in evidence_objs:
+            if ev.legacy:
+                reasons.append(
+                    f"证据 {ev.evidence_id} 是旧版格式，缺少可证明的字段语义，不能判定为 verified"
+                )
+                context_ok = False
             context_ok = _context_matches(claim, ev, reasons) and context_ok
+        if claim.metric is not None and not _metric_field_semantics_known(claim.metric):
+            reasons.append(
+                f"指标「{claim.metric}」未登记 Evidence 字段映射，无法做字段级数值校验"
+            )
+            context_ok = False
 
         # observed 和 baseline 必须来自同一条有效证据（5.4）。
-        # 不再把所有证据的数字混在一起匹配——按字段精确比对。
-        # 先找到包含 observed_value 的那条证据。
+        # 不做「结构化字段失败后退回全量数字集合」的兼容路径：
+        # 无法证明字段语义时只能 needs_review。
         matched_evidence: Evidence | None = None
         observed_matched = False
 
         if claim.observed_value is not None:
             for ev in evidence_objs:
-                field_values = ev.field_values
-                # observed_value 首先检查证据的 observed_value 字段
-                if ev.observed_value is not None and _close(
-                    ev.observed_value, claim.observed_value, rel_tol=0.001, abs_tol=0.5
-                ):
+                # 声明了指标时，observed 必须能在该指标的字段上找到；
+                # 仅凭 Evidence.observed_value 标量不能证明字段语义。
+                if _matches_evidence_fields(claim.observed_value, ev, claim.metric):
                     matched_evidence = ev
                     observed_matched = True
                     break
-                # 然后检查字段值映射（精确字段匹配）
-                if _matches_evidence_fields(claim.observed_value, field_values, claim.metric):
+                # 未声明指标的旧调用允许使用显式 observed_value（仍只做数值存在性校验）。
+                if (
+                    claim.metric is None
+                    and ev.observed_value is not None
+                    and _close(
+                        ev.observed_value, claim.observed_value, rel_tol=0.001, abs_tol=0.5
+                    )
+                ):
                     matched_evidence = ev
                     observed_matched = True
                     break
             claim.evidence_matched = observed_matched
             if not observed_matched:
-                # 退回到旧 numbers 列表（兼容无 field_values 的旧证据）
-                all_values = [v for ev in evidence_objs for v in _evidence_values(ev)]
-                observed_matched = _matches_evidence(claim.observed_value, all_values)
-                claim.evidence_matched = observed_matched
-                if not observed_matched:
-                    reasons.append("结论观测值未能在绑定证据中找到")
+                reasons.append("结论观测值未能在绑定证据的对应字段中找到")
         elif evidence_objs:
-            # 无 observed_value 时，检查文本中的数字是否出现在证据中
+            # 无 observed_value 时，只检查文本数字能否在带字段语义的值中找到。
             significant = [
                 n for n in _numbers(claim.text)
                 if abs(n) >= 100 or "%" in claim.text or "¥" in claim.text
             ]
-            all_values = [v for ev in evidence_objs for v in _evidence_values(ev)]
-            if significant and all_values:
-                observed_matched = any(_matches_evidence(n, all_values) for n in significant)
+            typed_values: list[float] = []
+            for ev in evidence_objs:
+                if ev.legacy:
+                    typed_values.extend(_evidence_values(ev))
+                else:
+                    for field in set(ev.field_value_lists) | set(ev.field_values):
+                        typed_values.extend(_field_value_series(ev, field))
+                    typed_values.extend(_evidence_values(ev))
+            if significant and typed_values:
+                observed_matched = any(
+                    _matches_evidence(n, typed_values, metric=claim.metric)
+                    for n in significant
+                )
                 claim.evidence_matched = observed_matched
                 if not observed_matched:
-                    reasons.append("结论中的数值未能在绑定证据中找到")
-            elif significant and not all_values:
-                reasons.append("绑定证据没有可用于比对的数值")
+                    reasons.append("结论中的数值未能在绑定证据的字段值中找到")
+            elif significant:
+                reasons.append("绑定证据没有可用于比对的字段数值")
 
-        # baseline 也必须来自同一条证据（优先匹配 matched_evidence）
+        # baseline 也只能来自同一证据，且必须来自显式 baseline 语义，
+        # 不能拿 observed 的 gmv 字段再当 baseline。
         if claim.baseline_value is not None:
             baseline_matched = False
             if matched_evidence is not None:
-                # 先检查同一条证据的 baseline_value
                 if matched_evidence.baseline_value is not None and _close(
                     matched_evidence.baseline_value, claim.baseline_value, rel_tol=0.001, abs_tol=0.5
                 ):
                     baseline_matched = True
-                else:
-                    field_values = matched_evidence.field_values
-                    if _matches_evidence_fields(claim.baseline_value, field_values, claim.metric):
-                        baseline_matched = True
+                elif _matches_baseline_fields(
+                    claim.baseline_value, matched_evidence, claim.metric
+                ):
+                    baseline_matched = True
             if not baseline_matched:
-                # 不允许从其他证据拼接 baseline
-                reasons.append("结论基线值未能在同一证据中找到，不允许跨证据拼接")
+                reasons.append("结论基线值未能在同一证据的基线语义字段中找到，不允许跨证据拼接")
                 if matched_evidence is None:
                     reasons.append("（无匹配证据可校验基线）")
 
-        # 计算过程复现（5.3）：不是检查表达式安全，而是检查计算结果正确。
-        # 系统根据 observed/baseline 和指标类型计算变化，与 claim 文本比对。
+        # 计算过程复现（5.3）：区分「表达式安全」「可以计算」与「结果正确」。
+        # calculation_verified 只在数值关系复现时为 True；语法安全单独记录。
         if claim.observed_value is not None:
+            calculation_verified: bool | None = None
             if claim.baseline_value is not None:
                 if claim.baseline_value == 0:
                     reasons.append("基线为 0，无法计算相对变化")
+                    calculation_verified = False
                 elif matched_evidence is None:
                     reasons.append("未找到匹配证据，无法复算")
+                    calculation_verified = False
                 else:
-                    # 系统计算相对变化，不信任 LLM 提供的 calculation 字符串。
-                    # calculation 仍可选提供，但只作为「计算关系说明」，不作为验证依据。
                     computed = (
                         claim.observed_value - claim.baseline_value
                     ) / claim.baseline_value
+                    percent_ok = True
                     claimed_pct = _percent(claim.text)
                     if claimed_pct is not None:
                         actual_pct = computed * 100
@@ -668,25 +887,47 @@ class EvidenceValidator:
                             reasons.append(
                                 f"结论声称 {claimed_pct:g}%，按证据计算为 {actual_pct:.2f}%"
                             )
-                        else:
-                            claim.calculation_verified = True
-                    else:
-                        # 无百分比文本：只要 observed/baseline 来自同一证据就标记计算已验证
-                        claim.calculation_verified = True
+                            percent_ok = False
+                    calc_ok = True
+                    if claim.calculation is not None:
+                        user_computed = safe_eval_calculation(claim.calculation)
+                        claim.calculation_safe = user_computed is not None
+                        if user_computed is None:
+                            reasons.append("claim 提供的计算式无法安全求值")
+                            calc_ok = False
+                        elif not (
+                            _close(user_computed, computed, rel_tol=0.01, abs_tol=0.001)
+                            or _close(
+                                user_computed,
+                                claim.observed_value,
+                                rel_tol=0.001,
+                                abs_tol=0.5,
+                            )
+                        ):
+                            reasons.append(
+                                "claim 提供的计算式与 observed/baseline 的数值关系不一致"
+                            )
+                            calc_ok = False
+                    calculation_verified = percent_ok and calc_ok
             else:
-                # 直接指标值：observable 必须来自证据
-                claim.calculation_verified = claim.observed_value is not None and observed_matched
-
-        # 如果 claim 提供了 calculation 字符串，检查它是否与系统计算一致（不信任但比对）
-        if claim.calculation and claim.calculation_verified is True:
-            user_computed = safe_eval_calculation(claim.calculation)
-            if user_computed is not None and claim.baseline_value and claim.baseline_value != 0:
-                system_computed = (
-                    claim.observed_value - claim.baseline_value
-                ) / claim.baseline_value
-                if not _close(user_computed, system_computed, rel_tol=0.01, abs_tol=0.001):
-                    reasons.append("claim 提供的计算式与系统按 observed/baseline 计算的结果不一致")
-                    claim.calculation_verified = False
+                # 直接指标值：observable 必须来自证据；若提供 calculation，
+                # 它必须能复现 observed_value，不能只满足语法安全。
+                if claim.calculation is not None:
+                    user_computed = safe_eval_calculation(claim.calculation)
+                    claim.calculation_safe = user_computed is not None
+                    if user_computed is None:
+                        reasons.append("claim 提供的计算式无法安全求值")
+                        calculation_verified = False
+                    elif not _close(
+                        user_computed, claim.observed_value, rel_tol=0.001, abs_tol=0.5
+                    ):
+                        reasons.append("claim 提供的计算式与 observed_value 不一致")
+                        calculation_verified = False
+                    else:
+                        calculation_verified = observed_matched
+                else:
+                    calculation_verified = observed_matched
+            claim.calculation_verified = calculation_verified
 
         # 文本中的数字必须能由证据/observed/baseline/系统计算解释。
         # 否则会出现「observed=880，文本写 999」却 verified 的漏洞。
@@ -703,6 +944,7 @@ class EvidenceValidator:
                 baseline=claim.baseline_value,
                 computed_pct=computed_pct,
                 evidence_numbers=evidence_numbers + list(claim.allowed_text_numbers),
+                ratio_metric=(claim.metric or "") in _RATIO_METRICS,
             )
             if unexplained:
                 reasons.append(f"结论文本中的数值无法由证据解释：{unexplained[:3]}")
@@ -721,22 +963,7 @@ class EvidenceValidator:
 
     def verify_claims(self, claims: list[Claim]) -> dict[str, Any]:
         verified = [self.verify_claim(c) for c in claims]
-        facts = [c for c in verified if c.assertion_type == "fact"]
-        recommendations = [c for c in verified if c.assertion_type == "recommendation"]
-        passed_facts = sum(1 for c in facts if c.claim_verified)
-        supported_recs = sum(1 for c in recommendations if c.status == "recommendation_supported")
-        needs_review = len(facts) - passed_facts
-        return {
-            "passed": needs_review == 0,
-            "total": len(verified),
-            "fact_total": len(facts),
-            "verified": passed_facts,
-            "unverified": needs_review,
-            "recommendation_total": len(recommendations),
-            "recommendation_supported": supported_recs,
-            "verified_rate": round(passed_facts / len(facts), 4) if facts else 1.0,
-            "claims": [c.to_dict() for c in verified],
-        }
+        return summarize_claims(verified)
 
     def claims_from_text(
         self,
@@ -811,6 +1038,30 @@ class EvidenceValidator:
             "note": "启发式抽取无法验证结论正确性；verified 恒为 0，请以 claim_verified 为准。",
             "claims": [c.to_dict() for c in claims],
         }
+
+
+def summarize_claims(verified: list[Claim]) -> dict[str, Any]:
+    """汇总已校验 Claim；调用方可先追加解析问题再汇总。
+
+    事实和建议分开统计：recommendation_supported 只表示「有关联证据」，
+    不表示建议效果已经被证明。
+    """
+    facts = [c for c in verified if c.assertion_type == "fact"]
+    recommendations = [c for c in verified if c.assertion_type == "recommendation"]
+    passed_facts = sum(1 for c in facts if c.claim_verified)
+    supported_recs = sum(1 for c in recommendations if c.status == "recommendation_supported")
+    needs_review = len(facts) - passed_facts
+    return {
+        "passed": needs_review == 0,
+        "total": len(verified),
+        "fact_total": len(facts),
+        "verified": passed_facts,
+        "unverified": needs_review,
+        "recommendation_total": len(recommendations),
+        "recommendation_supported": supported_recs,
+        "verified_rate": round(passed_facts / len(facts), 4) if facts else 1.0,
+        "claims": [c.to_dict() for c in verified],
+    }
 
 
 def validate_report_evidence(

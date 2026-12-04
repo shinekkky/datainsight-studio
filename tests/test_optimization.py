@@ -239,3 +239,67 @@ def test_optimization_api_endpoints(monkeypatch) -> None:
         prompt = client.get("/api/optimization/prompt?question=最近 7 天 GMV 是多少？").json()
         assert prompt["optimized"]["compressed_chars"] <= prompt["baseline"]["chars"]
         assert prompt["estimated_token_saved"] >= 0
+
+
+# ---- 最终收尾：真实 usage / 估算 / 价格版本 ----
+
+def test_cost_report_separates_real_and_estimated_usage() -> None:
+    cost_tracker.clear_calls()
+    cost_tracker.record_call(
+        trace_id="trace_usage",
+        model="claude-opus-5",
+        usage={"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 300},
+        usage_source="api",
+    )
+    cost_tracker.record_call(
+        trace_id="trace_usage",
+        model="claude-opus-5",
+        usage={"input_tokens": 500, "output_tokens": 100, "cache_read_input_tokens": 0},
+        usage_source="estimated",
+    )
+    report = cost_tracker.cost_report(days=30)
+    assert report["model_call_count"] == 2
+    assert report["total_input_tokens"] == 1500
+    assert report["total_output_tokens"] == 300
+    assert report["total_cache_read_tokens"] == 300
+    assert report["usage_sources"] == {"api": 1, "estimated": 1}
+    assert report["cache_hit_rate"] == pytest.approx(300 / 1800, abs=1e-4)
+    assert report["pricing_version"]
+    assert report["pricing_versions"]
+
+
+def test_record_call_rejects_invalid_tokens() -> None:
+    for usage in (
+        {"input_tokens": -1},
+        {"output_tokens": True},
+        {"cache_read_input_tokens": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            cost_tracker.record_call(
+                trace_id="trace_bad", model="claude-opus-5", usage=usage
+            )
+
+
+def test_unknown_model_price_is_marked_as_default_source() -> None:
+    result = estimate_cost("never-configured-model", 1_000_000, 0)
+    # 当前配置显式提供 default 兜底；必须标记为 default，不能伪装成模型专属价格。
+    assert result["used_default_price"] is True
+    assert result["pricing_version"]
+    assert result["price_source"]
+
+
+def test_query_cache_key_separates_parameters() -> None:
+    cache_manager.invalidate_all()
+    sql = "SELECT ? AS x"
+    cache_manager.put_query(sql, ("a",), rows=[{"x": "a"}])
+    assert cache_manager.get_query(sql, ("a",)) is not None
+    assert cache_manager.get_query(sql, ("b",)) is None
+    cache_manager.invalidate_all()
+
+
+def test_prompt_compression_tokens_are_labeled_estimated() -> None:
+    result = compress_context("GMV", "【数据库结构】\n表名：t\n字段：a")
+    payload = result.to_dict()
+    assert "估算" in payload["note"]
+    assert "estimated_tokens_before" in payload
+    assert "estimated_tokens_after" in payload

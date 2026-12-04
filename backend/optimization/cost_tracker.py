@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -37,17 +38,40 @@ def _ensure_table(conn) -> None:
             estimated_cost    REAL,
             currency          TEXT,
             price_source      TEXT,
+            pricing_version   TEXT,
+            used_default_price INTEGER NOT NULL DEFAULT 0,
+            usage_source      TEXT NOT NULL DEFAULT 'api',
             is_demo_price     INTEGER NOT NULL DEFAULT 0,
             created_at        TEXT NOT NULL
         )
         """
     )
+    # 兼容已存在的开发库：补齐口径字段。
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({_TABLE})")}
+    for column, ddl in (
+        ("pricing_version", "TEXT"),
+        ("used_default_price", "INTEGER NOT NULL DEFAULT 0"),
+        ("usage_source", "TEXT NOT NULL DEFAULT 'api'"),
+    ):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {column} {ddl}")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{_TABLE}_created ON {_TABLE}(created_at DESC)"
     )
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{_TABLE}_trace ON {_TABLE}(trace_id)"
     )
+
+
+def _token_count(value: Any, field: str) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} 必须是整数")
+    number = float(value)
+    if not math.isfinite(number) or number < 0 or number != int(number):
+        raise ValueError(f"{field} 必须是非负整数")
+    return int(number)
 
 
 def record_call(
@@ -59,14 +83,31 @@ def record_call(
     task_id: str | None = None,
     stage: str = "llm_call",
     pricing: PricingConfig | None = None,
+    usage_source: str = "api",
 ) -> dict[str, Any]:
-    """记录一次模型调用，返回含估算成本的字典。"""
+    """记录一次模型调用，返回含估算成本的字典。
+
+    usage_source: api（模型 API 返回的真实 usage）/ estimated（字符数等估算）
+    / missing（未取得 usage）。三者不能混为「真实 Token」。
+    """
+    if usage_source not in {"api", "estimated", "missing"}:
+        raise ValueError("usage_source 必须是 api / estimated / missing")
     usage = usage or {}
-    input_tokens = int(usage.get("input_tokens") or 0)
-    output_tokens = int(usage.get("output_tokens") or 0)
-    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+    input_tokens = _token_count(usage.get("input_tokens"), "input_tokens")
+    output_tokens = _token_count(usage.get("output_tokens"), "output_tokens")
+    cache_read = _token_count(
+        usage.get("cache_read_input_tokens"), "cache_read_input_tokens"
+    )
     config = pricing or load_pricing()
     estimate = config.estimate(model, input_tokens, output_tokens, cache_read)
+    if usage_source == "missing":
+        # 没有 API usage 时不能把 0 token 当成真实调用成本。
+        estimate = {
+            **estimate,
+            "cost": None,
+            "price_source": "missing_usage",
+            "reason": "未取得模型 API usage，成本不可计算",
+        }
 
     conn = get_connection()
     try:
@@ -76,8 +117,9 @@ def record_call(
             INSERT INTO {_TABLE}
                 (trace_id, task_id, stage, model, input_tokens, output_tokens,
                  cache_read_tokens, latency_ms, estimated_cost, currency,
-                 price_source, is_demo_price, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 price_source, pricing_version, used_default_price, usage_source,
+                 is_demo_price, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trace_id,
@@ -91,6 +133,9 @@ def record_call(
                 estimate.get("cost"),
                 estimate.get("currency"),
                 estimate.get("price_source"),
+                estimate.get("pricing_version"),
+                1 if estimate.get("used_default_price") else 0,
+                usage_source,
                 1 if estimate.get("demo") else 0,
                 datetime.now().isoformat(timespec="seconds"),
             ),
@@ -100,6 +145,7 @@ def record_call(
         conn.close()
     return {
         "model": model,
+        "usage_source": usage_source,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cache_read_tokens": cache_read,
@@ -174,6 +220,17 @@ def cost_report(days: int = 30) -> dict[str, Any]:
     total_cache = int(_sum(rows, "cache_read_tokens"))
     total_cost = sum(float(r["estimated_cost"]) for r in rows if r.get("estimated_cost") is not None)
     unknown = sum(1 for r in rows if r.get("estimated_cost") is None)
+    usage_sources: dict[str, int] = {}
+    pricing_versions: set[str] = set()
+    default_price_calls = 0
+    for r in rows:
+        source = str(r.get("usage_source") or "unknown")
+        usage_sources[source] = usage_sources.get(source, 0) + 1
+        if r.get("pricing_version"):
+            pricing_versions.add(str(r["pricing_version"]))
+        if r.get("used_default_price"):
+            default_price_calls += 1
+    cache_denominator = total_input + total_cache
 
     daily: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -192,13 +249,25 @@ def cost_report(days: int = 30) -> dict[str, Any]:
         "currency": pricing.currency,
         "pricing_note": pricing.note,
         "pricing_effective_date": pricing.effective_date,
+        "pricing_version": pricing.pricing_version,
         "calls": len(rows),
+        "model_call_count": len(rows),
         "traces": trace_count,
         "input_tokens": total_input,
         "output_tokens": total_output,
         "cache_read_tokens": total_cache,
+        "total_input_tokens": total_input,
+        "total_output_tokens": total_output,
+        "total_cache_read_tokens": total_cache,
         "total_tokens": total_input + total_output,
         "estimated_cost": round(total_cost, 6),
+        "total_estimated_cost": round(total_cost, 6),
+        "cache_hit_rate": (
+            round(total_cache / cache_denominator, 4) if cache_denominator else None
+        ),
+        "usage_sources": usage_sources,
+        "pricing_versions": sorted(pricing_versions),
+        "default_price_calls": default_price_calls,
         "unknown_price_calls": unknown,
         "avg_tokens_per_call": round((total_input + total_output) / len(rows), 1) if rows else 0.0,
         "avg_tokens_per_trace": (

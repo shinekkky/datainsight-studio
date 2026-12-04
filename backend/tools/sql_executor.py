@@ -70,8 +70,8 @@ _ALLOWED_FUNCTIONS = frozenset(
         "cast", "typeof", "quote",
         # 日期/时间
         "date", "time", "datetime", "julianday", "strftime", "unixepoch",
-        # 条件
-        "iif", "case", "in",
+        # 条件 / 匹配（LIKE/GLOB 由 SQLite 以函数动作回调）
+        "iif", "case", "in", "like", "glob",
         # 窗口
         "row_number", "rank", "dense_rank", "lag", "lead", "first_value",
         "last_value", "ntile", "cume_dist", "percent_rank", "nvl",
@@ -186,7 +186,7 @@ def _readonly_authorizer(
 
 def run_query(
     sql: str,
-    params: tuple[Any, ...] = (),
+    params: tuple[Any, ...] | dict[str, Any] = (),
     max_rows: int = DEFAULT_MAX_ROWS,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> QueryResult:
@@ -246,6 +246,10 @@ def run_query(
                 truncated=truncated,
                 elapsed_ms=(time.perf_counter() - start) * 1000,
             )
+        except sqlite3.ProgrammingError as e:
+            # 缺少/多余参数、参数类型不支持等绑定错误必须显式暴露，
+            # 不能让校验阶段与执行阶段对参数数量产生不同理解。
+            raise ValueError(f"SQL 参数绑定失败：{e}") from e
         except sqlite3.OperationalError as e:
             if timed_out:
                 raise QueryTimeoutError(

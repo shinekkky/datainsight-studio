@@ -274,3 +274,119 @@ def test_placeholder_forms_are_counted() -> None:
 def test_named_parameter_query_executes() -> None:
     result = run_query("SELECT :city AS city", {"city": "天津"})
     assert result.rows[0]["city"] == "天津"
+
+
+# ---- 最终收尾：参数绑定 / 副作用函数 / 清理与并发 ----
+
+def test_missing_parameter_is_rejected_explicitly() -> None:
+    with pytest.raises(ValueError, match="参数"):
+        run_query("SELECT :city AS city")
+
+
+def test_extra_parameter_is_rejected_explicitly() -> None:
+    with pytest.raises(ValueError, match="参数"):
+        run_query("SELECT ? AS x", (1, 2))
+
+
+def test_numbered_parameter_binding() -> None:
+    assert execute_query("SELECT ?1 AS x", (7,))[0]["x"] == 7
+    assert execute_query("SELECT ?5 AS x", (1, 2, 3, 4, 5))[0]["x"] == 5
+    with pytest.raises(ValueError, match="参数"):
+        run_query("SELECT ?5 AS x", (1, 2))
+
+
+def test_named_parameter_missing_key_is_rejected() -> None:
+    with pytest.raises(ValueError, match="参数"):
+        run_query("SELECT :city AS city", {"other": "x"})
+
+
+def test_unsupported_parameter_type_is_rejected() -> None:
+    with pytest.raises(ValueError, match="参数"):
+        run_query("SELECT ? AS x", (object(),))
+
+
+def test_side_effect_functions_are_blocked() -> None:
+    for sql in (
+        "SELECT load_extension('evil.dll')",
+        "SELECT writefile('/tmp/x', 'data')",
+        "SELECT readfile('/etc/passwd')",
+    ):
+        with pytest.raises(UnsafeQueryError):
+            execute_query(sql)
+
+
+def test_common_safe_functions_and_like_are_allowed() -> None:
+    rows = execute_query(
+        "SELECT ABS(-1) AS a, LENGTH('abc') AS b, "
+        "STRFTIME('%Y', '2026-01-01') AS c"
+    )
+    assert rows[0]["a"] == 1
+    assert rows[0]["b"] == 3
+    assert rows[0]["c"] == "2026"
+    like_rows = execute_query("SELECT city FROM daily_metrics WHERE city LIKE '天%' LIMIT 1")
+    assert like_rows
+
+
+def test_cte_cannot_shadow_forbidden_internal_table() -> None:
+    with pytest.raises(UnsafeQueryError):
+        execute_query(
+            "WITH _meta_tables AS (SELECT 1 AS x) SELECT * FROM _meta_tables"
+        )
+
+
+def test_timeout_cleanup_allows_subsequent_query() -> None:
+    slow = (
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000000) "
+        "SELECT COUNT(*) FROM c"
+    )
+    with pytest.raises(QueryTimeoutError):
+        run_query(slow, timeout_seconds=0.1)
+    assert execute_query("SELECT 1 AS x")[0]["x"] == 1
+
+
+def test_connection_closed_after_success_and_failure(monkeypatch) -> None:
+    import backend.tools.sql_executor as ex
+    from backend.database.connection import get_connection
+
+    class _Tracked:
+        def __init__(self) -> None:
+            self._conn = get_connection()
+            self.closed = False
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+        def close(self) -> None:
+            self.closed = True
+            self._conn.close()
+
+    tracked = _Tracked()
+    monkeypatch.setattr(ex, "get_connection", lambda: tracked)
+    result = run_query("SELECT 1 AS x")
+    assert result.rows[0]["x"] == 1
+    assert tracked.closed is True
+
+    tracked2 = _Tracked()
+    monkeypatch.setattr(ex, "get_connection", lambda: tracked2)
+    with pytest.raises(Exception):
+        run_query("SELECT * FROM missing_table_xyz")
+    assert tracked2.closed is True
+
+
+def test_concurrent_queries_do_not_cross_contaminate() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def safe(i: int) -> int:
+        return run_query(f"SELECT {i} AS x").rows[0]["x"]
+
+    def blocked() -> bool:
+        try:
+            run_query("DELETE FROM daily_metrics")
+        except UnsafeQueryError:
+            return True
+        return False
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        values = list(pool.map(safe, range(5)))
+        assert values == [0, 1, 2, 3, 4]
+        assert list(pool.map(lambda _: blocked(), range(5))) == [True] * 5

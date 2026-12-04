@@ -205,27 +205,42 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
     def count(event: str) -> int:
         return sum(1 for e in events if e["event"] == event)
 
-    def task_count(event: str) -> int:
-        """按 task_id 去重统计任务数（7.1）。
+    def _task_key(event: dict[str, Any]) -> str:
+        tid = event.get("task_id")
+        return str(tid) if tid else f"legacy-{event.get('id')}"
 
-        有 task_id 的事件按唯一 task_id 计；旧事件没有 task_id 时每个计 1，
-        避免历史数据被丢弃，同时防止同一任务重复上报被重复计数。
-        """
-        ids: set[str] = set()
-        legacy = 0
-        for e in events:
-            if e["event"] != event:
-                continue
-            tid = e.get("task_id")
-            if tid:
-                ids.add(str(tid))
-            else:
-                legacy += 1
-        return len(ids) + legacy
+    # 任务事实源：started 按 task_id 去重；终态按 task_id 取最后一条
+    # completed/failed，同一任务的重试/重复上报不会同时计成功和失败。
+    started_ids: set[str] = set()
+    started_by_day: dict[str, set[str]] = {}
+    terminal: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event["event"] == "task_started":
+            key = _task_key(event)
+            started_ids.add(key)
+            day = (event.get("created_at") or "")[:10]
+            started_by_day.setdefault(day, set()).add(key)
+        elif event["event"] in ("task_completed", "task_failed"):
+            key = _task_key(event)
+            current = terminal.get(key)
+            if current is None or int(event.get("id") or 0) >= int(
+                current.get("id") or 0
+            ):
+                terminal[key] = {
+                    "id": int(event.get("id") or 0),
+                    "status": (
+                        "completed"
+                        if event["event"] == "task_completed"
+                        else "failed"
+                    ),
+                    "duration_ms": event.get("duration_ms"),
+                    "module": event.get("module") or "unknown",
+                    "day": (event.get("created_at") or "")[:10],
+                }
 
-    started = task_count("task_started")
-    completed = task_count("task_completed")
-    failed = task_count("task_failed")
+    started = len(started_ids)
+    completed = sum(1 for item in terminal.values() if item["status"] == "completed")
+    failed = sum(1 for item in terminal.values() if item["status"] == "failed")
     finished = completed + failed
     # 完成率口径（7.2）：不再用 max() 掩盖数据不一致。
     # success_rate = 成功 / 已开始且已进入终态的任务数
@@ -238,18 +253,19 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
         completion_rate = None
     unfinished = max(0, started - finished)
     durations = [
-        float(e["duration_ms"])
-        for e in events
-        if e["event"] == "task_completed" and e.get("duration_ms") is not None
+        float(item["duration_ms"])
+        for item in terminal.values()
+        if item["status"] == "completed" and item["duration_ms"] is not None
     ]
     avg_duration_ms = sum(durations) / len(durations) if durations else None
 
-    # 功能使用：按模块统计完成的任务数
+    # 功能使用：按模块统计完成的任务数（同一 task 只计一次）
     module_counts: dict[str, int] = {}
-    for e in events:
-        if e["event"] == "task_completed":
-            module = e.get("module") or "unknown"
-            module_counts[module] = module_counts.get(module, 0) + 1
+    for item in terminal.values():
+        if item["status"] != "completed":
+            continue
+        module = item["module"]
+        module_counts[module] = module_counts.get(module, 0) + 1
     feature_usage = [
         {"module": k, "tasks": v}
         for k, v in sorted(module_counts.items(), key=lambda kv: kv[1], reverse=True)
@@ -335,16 +351,20 @@ def product_metrics(days: int = 30) -> dict[str, Any]:
         token_stats["available"] = False
         token_stats["warning"] = f"Token 统计查询失败：{e}"
 
-    # 每日任务量
-    daily: dict[str, dict[str, int]] = {}
-    for e in events:
-        if e["event"] not in ("task_started", "task_completed", "task_failed"):
-            continue
-        day = (e.get("created_at") or "")[:10]
-        row = daily.setdefault(day, {"started": 0, "completed": 0, "failed": 0})
-        row[e["event"].replace("task_", "")] += 1
+    # 每日任务量：使用同一份 started/终态事实源，不能把事件数当任务数。
+    daily: dict[str, dict[str, set[str]]] = {}
+    for day, keys in started_by_day.items():
+        daily.setdefault(
+            day, {"started": set(), "completed": set(), "failed": set()}
+        )["started"].update(keys)
+    for key, item in terminal.items():
+        day = item["day"]
+        daily.setdefault(
+            day, {"started": set(), "completed": set(), "failed": set()}
+        )[item["status"]].add(key)
     daily_tasks = [
-        {"date": d, **v} for d, v in sorted(daily.items())
+        {"date": day, **{name: len(ids) for name, ids in bucket.items()}}
+        for day, bucket in sorted(daily.items())
     ]
 
     by_target: dict[str, list[dict[str, Any]]] = {}

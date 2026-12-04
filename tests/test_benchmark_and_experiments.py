@@ -119,3 +119,122 @@ def test_benchmark_api_metadata_and_oracle_run() -> None:
 def test_experiment_result_endpoint_rejects_unknown_name() -> None:
     with TestClient(app) as client:
         assert client.get("/api/experiments/results/not-exist").status_code == 404
+
+
+# ---- 最终收尾：A/B 统计口径 ----
+
+def test_compare_means_zero_baseline_relative_lift_is_undefined() -> None:
+    from backend.experiments.metric_analysis import compare_means
+
+    result = compare_means([0, 0, 0, 0], [1, 2, 3, 4])
+    assert result.relative_lift is None
+    assert result.to_dict()["relative_lift"] is None
+
+
+def test_compare_rates_zero_baseline_relative_lift_is_undefined() -> None:
+    from backend.experiments.metric_analysis import compare_rates
+
+    result = compare_rates(0, 100, 10, 100)
+    assert result.relative_lift is None
+    assert result.to_dict()["relative_lift"] is None
+
+
+def test_variant_summary_excludes_failed_cancelled_and_refunds() -> None:
+    from backend.experiments.metric_analysis import variant_metric_summary
+
+    orders = [
+        {"variant": "control", "user_id": "u1", "pay_status": "success",
+         "order_status": "completed", "total_amount": 100, "refund_amount": 20},
+        {"variant": "control", "user_id": "u1", "pay_status": "success",
+         "order_status": "cancelled", "total_amount": 50, "refund_amount": 0},
+        {"variant": "control", "user_id": "u2", "pay_status": "failed",
+         "order_status": "cancelled", "total_amount": 30, "refund_amount": 0},
+        {"variant": "control", "user_id": "u2", "pay_status": "success",
+         "order_status": "completed", "total_amount": 80, "refund_amount": 0},
+    ]
+    summary = variant_metric_summary(orders)
+    control = summary["control"]
+    # 退款后净额 80；取消/支付失败订单不计 GMV。
+    assert control["avg_gmv"] == (80.0, 2)
+    assert control["avg_orders"] == (1.0, 2)
+    # 支付成功且未取消 2 单 / 全部 4 单
+    assert control["paid_order_rate"] == (0.5, 4)
+
+
+def test_variant_summary_srm_uses_configured_ratio() -> None:
+    from backend.experiments.srm_check import check_srm
+
+    balanced = check_srm({"control": 60, "treatment": 40}, {"control": 0.6, "treatment": 0.4})
+    assert balanced.passed is True
+    mismatched = check_srm({"control": 80, "treatment": 20}, {"control": 0.5, "treatment": 0.5})
+    assert mismatched.passed is False
+
+
+def test_duplicate_user_in_multiple_variants_is_rejected(monkeypatch) -> None:
+    import backend.agents.business_ops as ops
+
+    rows = [
+        {"grp": "control", "user_id": "u1", "gmv": 100, "orders": 1}
+        for _ in range(40)
+    ]
+    rows += [
+        {"grp": "treatment", "user_id": f"t{i}", "gmv": 100, "orders": 1}
+        for i in range(40)
+    ]
+    rows.append({"grp": "treatment", "user_id": "u1", "gmv": 100, "orders": 1})
+    monkeypatch.setattr(ops, "_experiment_assignment_rows", lambda: (rows, "experiment_assignments"))
+    result = ops.BusinessOpsAgent().analyze_experiment()
+    assert result["status"] == "unsupported"
+    assert "多个" in result["answer"] or "重复" in result["answer"]
+
+
+def test_experiment_report_includes_non_order_users(monkeypatch) -> None:
+    """报告的人均 GMV 分母必须是全部分流用户，而不是只算下单用户。"""
+    import sqlite3
+
+    from backend.experiments.experiment_report import build_report
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE experiments (
+            experiment_id TEXT PRIMARY KEY, name TEXT, hypothesis TEXT, status TEXT,
+            start_date TEXT, end_date TEXT, traffic_ratio REAL, primary_metric TEXT,
+            guardrail_metrics TEXT, alpha REAL, power REAL, mde REAL,
+            variants_json TEXT, owner TEXT, created_at TEXT
+        );
+        CREATE TABLE experiment_assignments (
+            experiment_id TEXT, user_id TEXT, variant TEXT, assigned_at TEXT
+        );
+        CREATE TABLE orders (
+            order_id TEXT, user_id TEXT, order_date TEXT, total_amount REAL,
+            pay_status TEXT, order_status TEXT, refund_amount REAL,
+            city TEXT, category TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO experiments VALUES ('e1','t','h','completed','2026-01-01','2026-01-07',"
+        "1.0,'人均 GMV','[]',0.05,0.8,0.05,"
+        "'[{\"name\":\"control\",\"weight\":0.5},{\"name\":\"treatment\",\"weight\":0.5}]',"
+        "'x','2026-01-01')"
+    )
+    # 每组 10 人，其中 5 人下单；未下单用户必须计入人均分母。
+    for group in ("control", "treatment"):
+        for i in range(10):
+            conn.execute(
+                "INSERT INTO experiment_assignments VALUES ('e1',?,?, '2026-01-01')",
+                (f"{group}-{i}", group),
+            )
+            if i < 5:
+                conn.execute(
+                    "INSERT INTO orders VALUES (?,?, '2026-01-02', 100, 'success', "
+                    "'completed', 0, '上海', '酒店')",
+                    (f"{group}-o-{i}", f"{group}-{i}"),
+                )
+    conn.commit()
+    report = build_report("e1", conn=conn)
+    conn.close()
+    assert report["metric_summary"]["control"]["avg_gmv"]["value"] == 50.0
+    assert report["metric_summary"]["control"]["avg_gmv"]["n"] == 10

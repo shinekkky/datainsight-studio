@@ -306,3 +306,83 @@ def test_extra_experiment_variant_is_rejected(monkeypatch) -> None:
     result = BusinessOpsAgent().analyze_experiment()
     assert result["status"] == "unsupported"
     assert "holdout" in result["answer"]
+
+
+# ---- 最终收尾：字段绑定 / 公式 / 语义状态分离 ----
+
+def test_binding_exposes_field_formula_and_semantic_status() -> None:
+    verified = validate_sql(
+        "SELECT SUM(clicks) * 1.0 / SUM(impressions) AS ctr FROM daily_metrics",
+        metric_key="ctr",
+    ).metric_binding
+    assert verified["field_binding_status"] == "verified"
+    assert verified["formula_status"] == "verified"
+    assert verified["semantic_status"] == "verified"
+
+    # revenue 的字段绑定通过，但没有配置公式规则：公式状态必须独立标记。
+    revenue = validate_sql(
+        "SELECT SUM(pay_amount) AS revenue FROM payments", metric_key="revenue"
+    ).metric_binding
+    assert revenue["field_binding_status"] == "verified"
+    assert revenue["formula_status"] == "not_applicable"
+    assert revenue["semantic_status"] == "verified"
+
+
+def test_ctr_alias_specific_reverse_formula_is_mismatch() -> None:
+    """同一 SQL 中有正确和反向两个除法时，必须看 ctr 别名对应的表达式。"""
+    report = validate_sql(
+        "SELECT SUM(clicks) * 1.0 / SUM(impressions) AS ok, "
+        "SUM(impressions) * 1.0 / SUM(clicks) AS ctr FROM daily_metrics",
+        metric_key="ctr",
+    )
+    assert report.metric_binding["formula_status"] == "mismatch"
+    assert report.semantic_status == "mismatch"
+    assert report.passed is False
+    assert "方向" in report.metric_binding["reason"]
+
+
+def test_ctr_integer_division_risk_is_not_verified() -> None:
+    """SUM(clicks) / SUM(impressions) 在 SQLite 上可能整数除法。"""
+    report = validate_sql(
+        "SELECT SUM(clicks) / SUM(impressions) AS ctr FROM daily_metrics",
+        metric_key="ctr",
+    )
+    assert report.metric_binding["field_binding_status"] == "verified"
+    assert report.metric_binding["formula_status"] == "unknown"
+    assert report.semantic_status == "unknown"
+    assert report.passed is True  # unknown 不阻断，但不得宣称 verified
+    assert any("整数除法" in i.message for i in report.warnings)
+
+
+def test_avg_of_ratio_is_not_accepted_for_ctr() -> None:
+    """CTR 定义是聚合分子/分母，不能把行级比率的 AVG 当口径。"""
+    report = validate_sql(
+        "SELECT AVG(clicks * 1.0 / impressions) AS ctr FROM daily_metrics",
+        metric_key="ctr",
+    )
+    assert report.metric_binding["formula_status"] == "mismatch"
+    assert report.semantic_status == "mismatch"
+    assert report.passed is False
+    assert "AVG" in report.metric_binding["reason"]
+
+
+def test_revenue_requires_payment_success_filter() -> None:
+    """订单表营收必须按支付成功口径过滤，否则不能直接通过。"""
+    report = validate_sql(
+        "SELECT SUM(total_amount) AS revenue FROM orders", metric_key="revenue"
+    )
+    assert report.metric_binding["field_binding_status"] == "verified"
+    assert report.metric_binding["semantic_status"] != "verified"
+    assert report.semantic_status != "verified"
+    assert report.passed is False
+
+
+def test_unknown_metric_exposes_independent_unknown_statuses() -> None:
+    report = validate_sql(
+        "SELECT SUM(gmv) FROM daily_metrics", metric_key="not_registered"
+    )
+    binding = report.metric_binding
+    assert binding["field_binding_status"] == "unknown"
+    assert binding["formula_status"] == "unknown"
+    assert binding["semantic_status"] == "unknown"
+    assert report.semantic_status == "unknown"

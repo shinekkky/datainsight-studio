@@ -4,6 +4,7 @@ from backend.validators.evidence_validator import (
     EvidenceStore,
     EvidenceValidator,
     safe_eval_calculation,
+    summarize_claims,
     validate_report_evidence,
 )
 from backend.validators.result_validator import (
@@ -28,6 +29,7 @@ __all__ = [
     "ValidationIssue",
     "mask_sql",
     "safe_eval_calculation",
+    "summarize_claims",
     "validate_analysis_result",
     "validate_report_evidence",
     "validate_rows",

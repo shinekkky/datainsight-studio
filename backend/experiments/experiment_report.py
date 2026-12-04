@@ -104,17 +104,18 @@ def _variant_of(user_id: str, config: ExperimentConfig) -> str:
 def _load_orders(
     experiment_id: str, conn: sqlite3.Connection
 ) -> list[dict[str, Any]]:
-    """取出实验期内订单，附上变体归属。
+    """取出实验窗口内订单，附上变体归属。
 
-    变体归属以 experiment_assignments 为准；历史数据缺分配记录时
-    回退到用同一套分流算法重算（哈希分流是确定的，结果一致）。
+    只使用 experiment_assignments 的真实分配记录；缺失分配记录的用户标为
+    unknown，不纳入用户级样本，避免用重算分流冒充真实实验数据。
     """
+    start_date, end_date = _config_window(conn, experiment_id)
     rows = conn.execute(
-        "SELECT o.order_id, o.user_id, o.order_date, o.total_amount, o.pay_status, "
-        "o.order_status, o.city, o.category "
-        "FROM orders o WHERE o.order_date >= ? "
+        "SELECT o.order_id, o.user_id, o.order_date, o.total_amount, "
+        "o.refund_amount, o.pay_status, o.order_status, o.city, o.category "
+        "FROM orders o WHERE o.order_date >= ? AND o.order_date <= ? "
         "ORDER BY o.order_date",
-        (_config_start(conn, experiment_id),),
+        (start_date, end_date),
     ).fetchall()
     assignment_rows = conn.execute(
         "SELECT user_id, variant FROM experiment_assignments WHERE experiment_id = ?",
@@ -130,11 +131,17 @@ def _load_orders(
     return out
 
 
-def _config_start(conn: sqlite3.Connection, experiment_id: str) -> str:
+def _config_window(conn: sqlite3.Connection, experiment_id: str) -> tuple[str, str]:
     row = conn.execute(
-        "SELECT start_date FROM experiments WHERE experiment_id = ?", (experiment_id,)
+        "SELECT start_date, end_date FROM experiments WHERE experiment_id = ?",
+        (experiment_id,),
     ).fetchone()
-    return row["start_date"] if row else "0000-01-01"
+    if not row:
+        return "0000-01-01", "9999-12-31"
+    return (
+        row["start_date"] or "0000-01-01",
+        row["end_date"] or "9999-12-31",
+    )
 
 
 def build_report(
@@ -157,10 +164,13 @@ def build_report(
 
         problems = config.validate()
         orders = _load_orders(experiment_id, conn)
-        assignments = conn.execute(
-            "SELECT user_id, variant FROM experiment_assignments WHERE experiment_id = ?",
-            (experiment_id,),
-        ).fetchall()
+        assignments = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT user_id, variant FROM experiment_assignments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchall()
+        ]
 
         # ---- 2. SRM ----
         observed: dict[str, int] = {}
@@ -174,38 +184,60 @@ def build_report(
         srm = check_srm(observed, expected_ratio)
 
         # ---- 4. 指标分析 ----
-        summary = variant_metric_summary(orders)
+        summary = variant_metric_summary(orders, assignments=assignments)
         control, treatment = config.control, config.treatment
         comparisons: list[dict[str, Any]] = []
         raw_p: list[float] = []
 
         if control in summary and treatment in summary:
-            control_users = variant_user_values(orders, control, "gmv")
-            treatment_users = variant_user_values(orders, treatment, "gmv")
+            confidence_level = 1 - config.alpha
+            control_users = variant_user_values(
+                orders, control, "gmv", assignments=assignments
+            )
+            treatment_users = variant_user_values(
+                orders, treatment, "gmv", assignments=assignments
+            )
             if len(control_users) >= 2 and len(treatment_users) >= 2:
                 cmp_gmv = compare_means(
-                    control_users, treatment_users, alpha=config.alpha, metric="avg_gmv"
+                    control_users,
+                    treatment_users,
+                    alpha=config.alpha,
+                    metric="avg_gmv",
+                    confidence_level=confidence_level,
                 )
                 comparisons.append(cmp_gmv.to_dict())
                 raw_p.append(cmp_gmv.p_value)
 
-            control_orders = variant_user_values(orders, control, "orders")
-            treatment_orders = variant_user_values(orders, treatment, "orders")
+            control_orders = variant_user_values(
+                orders, control, "orders", assignments=assignments
+            )
+            treatment_orders = variant_user_values(
+                orders, treatment, "orders", assignments=assignments
+            )
             if len(control_orders) >= 2 and len(treatment_orders) >= 2:
                 cmp_orders = compare_means(
                     control_orders,
                     treatment_orders,
                     alpha=config.alpha,
                     metric="avg_orders",
+                    confidence_level=confidence_level,
                 )
                 comparisons.append(cmp_orders.to_dict())
                 raw_p.append(cmp_orders.p_value)
 
-            control_aov = variant_user_values(orders, control, "aov")
-            treatment_aov = variant_user_values(orders, treatment, "aov")
+            control_aov = variant_user_values(
+                orders, control, "aov", assignments=assignments
+            )
+            treatment_aov = variant_user_values(
+                orders, treatment, "aov", assignments=assignments
+            )
             if len(control_aov) >= 2 and len(treatment_aov) >= 2:
                 cmp_aov = compare_means(
-                    control_aov, treatment_aov, alpha=config.alpha, metric="aov"
+                    control_aov,
+                    treatment_aov,
+                    alpha=config.alpha,
+                    metric="aov",
+                    confidence_level=confidence_level,
                 )
                 comparisons.append(cmp_aov.to_dict())
                 raw_p.append(cmp_aov.p_value)
@@ -347,8 +379,16 @@ def _decide(
         }
 
     significant = primary.get("significant", False)
-    lift = primary.get("relative_lift", 0.0)
+    lift = primary.get("relative_lift")
     rationale: list[str] = []
+    if lift is None:
+        return {
+            "status": "hold",
+            "label": "基线为 0，相对提升不可计算",
+            "summary": "对照组基线为 0，相对提升没有定义；不能把 0 当作「无变化」。",
+            "rationale": ["相对提升 = 绝对差异 / 对照组基线，基线为 0 时未定义"],
+            "next_steps": ["人工复核基线口径", "改用绝对差异或其它可比基线", "确认指标定义后重跑"],
+        }
 
     if sample_size.get("available") and not sample_size.get("sufficient", True):
         rationale.append(
@@ -414,11 +454,9 @@ def _compose_answer(
         return "缺少分组数据，无法给出结论。"
     c = summary[control].get("avg_gmv", (0.0, 0))[0]
     t = summary[treatment].get("avg_gmv", (0.0, 0))[0]
-    lift = (t - c) / c if c else 0.0
-    base = (
-        f"对照组（{control}）人均 GMV ¥{c:,.0f}，实验组（{treatment}）¥{t:,.0f}，"
-        f"变化 {lift:+.1%}。"
-    )
+    lift = (t - c) / c if c else None
+    base = f"对照组（{control}）人均 GMV ¥{c:,.0f}，实验组（{treatment}）¥{t:,.0f}，"
+    base += f"变化 {lift:+.1%}。" if lift is not None else "相对变化不可计算（基线为 0）。"
     if primary is not None:
         p_adj = primary.get("p_value_adjusted", primary.get("p_value"))
         base += (

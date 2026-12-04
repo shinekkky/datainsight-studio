@@ -371,7 +371,7 @@ A: 方案做了（参与者、任务脚本、SEQ/CSAT、分析方式），但还
 pip install -r requirements.txt
 cp .env.example .env   # 填 ANTHROPIC_API_KEY（v2 才需要）
 python main.py         # http://127.0.0.1:8020
-pytest -q              # 61 passed（测试使用独立临时 DB，不污染开发库）
+pytest -q              # 317 passed（测试使用独立临时 DB，不污染开发库）
 python -m evaluation.run_eval              # v1 评测（免 key）
 python -m evaluation.run_eval --product    # 分析一致性 10 项
 python -m evaluation.run_eval --llm        # 含 LLM 评测（需 key，产生费用）

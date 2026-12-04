@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -107,10 +108,19 @@ _METRIC_HINTS: dict[str, tuple[str, ...]] = {
 
 @dataclass
 class BindingResult:
-    """一次指标语义校验的结果（结构化，供 Agent / Trace 使用）。"""
+    """一次指标语义校验的结果（结构化，供 Agent / Trace 使用）。
 
-    status: str  # verified | mismatch | unknown
+    三个状态必须分开看：
+    - field_binding_status：SQL 实际读取的字段是否满足指标口径；
+    - formula_status：公式/聚合方式是否正确（无法证明时 unknown）；
+    - semantic_status：综合结论。字段存在不等于公式正确。
+    """
+
+    status: str  # verified | mismatch | unknown（兼容字段，等于 semantic_status）
     metric: str | None = None
+    field_binding_status: str = "unknown"
+    formula_status: str = "unknown"
+    semantic_status: str = "unknown"
     matched_tables: list[str] = field(default_factory=list)
     matched_columns: list[str] = field(default_factory=list)
     matched_tokens: list[str] = field(default_factory=list)
@@ -129,6 +139,9 @@ class BindingResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
+            "field_binding_status": self.field_binding_status,
+            "formula_status": self.formula_status,
+            "semantic_status": self.semantic_status,
             "metric": self.metric,
             "matched_tables": self.matched_tables,
             "matched_columns": self.matched_columns,
@@ -190,10 +203,23 @@ def evaluate_metric_binding(
     此时返回 unknown，而不是 verified。
     """
     if not metric_key:
-        return BindingResult(status="unknown", reason="未识别到指标口径")
+        return BindingResult(
+            status="unknown",
+            field_binding_status="unknown",
+            formula_status="unknown",
+            semantic_status="unknown",
+            reason="未识别到指标口径",
+        )
     rules = METRIC_SQL_RULES.get(metric_key)
     if not rules:
-        return BindingResult(status="unknown", metric=metric_key, reason="指标未登记 SQL 绑定规则")
+        return BindingResult(
+            status="unknown",
+            metric=metric_key,
+            field_binding_status="unknown",
+            formula_status="unknown",
+            semantic_status="unknown",
+            reason="指标未登记 SQL 绑定规则",
+        )
 
     table_set = {t.lower() for t in (tables or [])}
     col_set = {c.lower() for c in (columns or [])}
@@ -203,6 +229,9 @@ def evaluate_metric_binding(
         return BindingResult(
             status="unknown",
             metric=metric_key,
+            field_binding_status="unknown",
+            formula_status="unknown",
+            semantic_status="unknown",
             matched_tables=sorted(table_set),
             matched_columns=sorted(col_set),
             rule=_rule_dict(rules),
@@ -223,36 +252,32 @@ def evaluate_metric_binding(
                 missing.append(" / ".join(group))
 
     if not missing:
-        # 字段依赖通过后，再做轻量公式校验（3.7）。
+        # 字段依赖通过后，再分别做公式与业务过滤校验。
         formula_status, formula_reason = _check_formula(metric_key, normalized_sql)
-        if formula_status == "mismatch":
-            return BindingResult(
-                status="mismatch",
-                metric=metric_key,
-                matched_tables=sorted(table_set),
-                matched_columns=sorted(col_set),
-                matched_tokens=tokens,
-                rule=_rule_dict(rules),
-                reason=formula_reason,
-            )
-        if formula_status == "unknown":
-            return BindingResult(
-                status="unknown",
-                metric=metric_key,
-                matched_tables=sorted(table_set),
-                matched_columns=sorted(col_set),
-                matched_tokens=tokens,
-                rule=_rule_dict(rules),
-                reason=formula_reason,
-            )
+        filter_status, filter_reason = _check_required_filters(
+            metric_key, sorted(table_set), normalized_sql
+        )
+        reasons = [r for r in (formula_reason, filter_reason) if r]
+        reason = "SQL 实际读取的字段满足指标口径" + (
+            "；" + "；".join(reasons) if reasons else ""
+        )
+        if formula_status == "mismatch" or filter_status == "mismatch":
+            semantic_status = "mismatch"
+        elif formula_status == "unknown" or filter_status == "unknown":
+            semantic_status = "unknown"
+        else:
+            semantic_status = "verified"
         return BindingResult(
-            status="verified",
+            status=semantic_status,
             metric=metric_key,
+            field_binding_status="verified",
+            formula_status=formula_status,
+            semantic_status=semantic_status,
             matched_tables=sorted(table_set),
             matched_columns=sorted(col_set),
             matched_tokens=tokens,
             rule=_rule_dict(rules),
-            reason="SQL 实际读取的字段满足指标口径" + (f"；{formula_reason}" if formula_reason else ""),
+            reason=reason,
         )
 
     fallback = DIRECT_COLUMN_FALLBACK.get(metric_key, ())
@@ -264,6 +289,9 @@ def evaluate_metric_binding(
         return BindingResult(
             status="unknown",
             metric=metric_key,
+            field_binding_status="unknown",
+            formula_status="unknown",
+            semantic_status="unknown",
             matched_tables=sorted(table_set),
             matched_columns=sorted(col_set),
             matched_tokens=tokens,
@@ -277,6 +305,9 @@ def evaluate_metric_binding(
     return BindingResult(
         status="mismatch",
         metric=metric_key,
+        field_binding_status="mismatch",
+        formula_status="unknown",
+        semantic_status="mismatch",
         matched_tables=sorted(table_set),
         matched_columns=sorted(col_set),
         matched_tokens=tokens,
@@ -298,43 +329,170 @@ _FORMULA_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "arpu": (("gmv", "total_amount", "pay_amount", "amount"), ("user_id",)),
 }
 
+# 指标必须满足的业务过滤条件。缺少时不能把「字段对了」当成「口径对了」。
+_REQUIRED_FILTER_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    # 订单表营收必须限定支付成功；payments 表本身即为支付流水，不强制。
+    "revenue": (("orders",), ("pay_status",)),
+}
+
+
+def _token_present(tokens: tuple[str, ...], text: str) -> bool:
+    return any(
+        re.search(rf"(?<![a-z0-9_]){re.escape(t.lower())}(?![a-z0-9_])", text)
+        for t in tokens
+    )
+
+
+def _top_level_select_items(sql: str) -> list[str]:
+    """取出最外层 SELECT 列表；只做轻量括号层级切分，不追求完整 SQL AST。"""
+    lower = sql.lower()
+    depth = 0
+    select_start: int | None = None
+    from_start: int | None = None
+    for index, char in enumerate(lower):
+        if char == "(":
+            depth += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            continue
+        if depth:
+            continue
+        before = lower[index - 1] if index else " "
+        if select_start is None and lower.startswith("select", index):
+            after = lower[index + 6] if index + 6 < len(lower) else " "
+            if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
+                select_start = index
+        elif select_start is not None and lower.startswith("from", index):
+            after = lower[index + 4] if index + 4 < len(lower) else " "
+            if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
+                from_start = index
+                break
+    if select_start is None or from_start is None:
+        return []
+    body = lower[select_start + 6 : from_start]
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(body):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == "," and depth == 0:
+            items.append(body[start:index].strip())
+            start = index + 1
+    items.append(body[start:].strip())
+    return [item for item in items if item]
+
+
+def _metric_expression(normalized_sql: str, metric_key: str) -> str:
+    """优先取别名为指标名的 SELECT 表达式，避免别的除号为错误公式背书。"""
+    for item in _top_level_select_items(normalized_sql):
+        alias = re.search(r"([a-z_][\w$]*)\s*$", item)
+        if alias and alias.group(1) == metric_key.lower():
+            return item
+    return normalized_sql
+
+
+def _has_float_promotion(text: str) -> bool:
+    return bool(
+        re.search(r"\b1\.0\b", text)
+        or re.search(r"\bcast\s*\([^)]*\bas\s+(?:real|float|double)\b", text)
+    )
+
+
+def _has_zero_guard(text: str) -> bool:
+    return bool(re.search(r"\bnullif\s*\(", text) or re.search(r"\bcase\b", text))
+
+
+def _check_required_filters(
+    metric_key: str, tables: list[str] | None, normalized_sql: str
+) -> tuple[str, str]:
+    rule = _REQUIRED_FILTER_RULES.get(metric_key)
+    if not rule:
+        return "not_applicable", ""
+    table_tokens, filter_tokens = rule
+    table_set = {t.lower() for t in (tables or [])}
+    if not any(token in table_set for token in table_tokens):
+        return "not_applicable", ""
+    if not _token_present(filter_tokens, normalized_sql):
+        return (
+            "mismatch",
+            f"指标「{metric_key}」要求过滤 {'/'.join(filter_tokens)}，但 SQL 未包含该条件",
+        )
+    return "verified", "必要业务过滤条件存在"
+
 
 def _check_formula(metric_key: str, normalized_sql: str) -> tuple[str, str]:
     """轻量公式校验（3.7）。
 
-    返回 (status, reason)：verified / mismatch / unknown。
+    返回 (formula_status, reason)：verified / mismatch / unknown / not_applicable。
     - 比率指标必须包含除号；
-    - 分子 token 应出现在除号前，分母 token 出现在除号后；
-    - 无法在 SQL 文本中定位时返回 unknown，而不是 verified。
+    - 检查别名对应表达式中的分子/分母方向，避免其他正确除号背书；
+    - 识别 AVG(行级比率) 与 SQLite 整数除法风险；
+    - 无法确认时返回 unknown，而不是 verified。
     """
     rule = _FORMULA_RULES.get(metric_key)
     if not rule:
-        return "not_applicable", ""
+        return "not_applicable", "该指标未配置公式校验规则（field binding 已通过）"
     sql = normalized_sql or ""
     if not sql:
         return "unknown", "缺少 SQL 文本，无法验证计算公式"
-    if "/" not in sql:
+    expression = _metric_expression(sql, metric_key)
+    if "/" not in expression:
         return "mismatch", f"指标「{metric_key}」是比率指标，但 SQL 未包含除法运算"
+
     numerator_tokens, denominator_tokens = rule
+    if (
+        re.search(r"\bavg\s*\(", expression)
+        and _token_present(numerator_tokens, expression)
+        and _token_present(denominator_tokens, expression)
+    ):
+        return (
+            "mismatch",
+            f"指标「{metric_key}」应使用 SUM(分子)/SUM(分母)，"
+            "不能使用 AVG(行级比率)",
+        )
 
-    def _contains(tokens: tuple[str, ...], text: str) -> bool:
-        return any(t.lower() in text for t in tokens)
-
-    # 逐个别检查除法：多指标 SQL 中可能有多个除号（如 CTR 和 CVR 同句）。
-    # 只要存在一个除号满足「分子在前、分母在后」即视为公式方向正确；
-    # 如果只出现反向，则 mismatch；否则 unknown。
-    reverse_seen = False
-    for idx, ch in enumerate(sql):
-        if ch != "/":
+    correct = 0
+    reverse = 0
+    for index, char in enumerate(expression):
+        if char != "/":
             continue
-        before, after = sql[:idx], sql[idx + 1:]
-        if _contains(numerator_tokens, before) and _contains(denominator_tokens, after):
-            return "verified", "分子在除号前、分母在除号后"
-        if _contains(denominator_tokens, before) and _contains(numerator_tokens, after):
-            reverse_seen = True
-    if reverse_seen:
+        before, after = expression[:index], expression[index + 1 :]
+        numerator_before = _token_present(numerator_tokens, before)
+        denominator_after = _token_present(denominator_tokens, after)
+        denominator_before = _token_present(denominator_tokens, before)
+        numerator_after = _token_present(numerator_tokens, after)
+        if numerator_before and denominator_after and not (
+            denominator_before and numerator_after
+        ):
+            correct += 1
+        elif denominator_before and numerator_after and not (
+            numerator_before and denominator_after
+        ):
+            reverse += 1
+
+    if reverse and correct:
+        return (
+            "unknown",
+            f"指标「{metric_key}」的别名表达式同时存在正向和反向除法，无法确认口径",
+        )
+    if reverse:
         return "mismatch", f"指标「{metric_key}」的分子/分母方向相反"
-    return "unknown", f"无法确认指标「{metric_key}」的分子/分母与除法的关系"
+    if not correct:
+        return "unknown", f"无法确认指标「{metric_key}」的分子/分母与除法的关系"
+
+    reason = "分子在除号前、分母在除号后"
+    if not _has_float_promotion(expression):
+        return (
+            "unknown",
+            reason + "；但未显式 *1.0 或 CAST AS REAL，SQLite 整数除法可能截断",
+        )
+    if not _has_zero_guard(expression):
+        reason += "；未显式 NULLIF/CASE 除零保护（风险提示，不否定方向）"
+    return "verified", reason
 
 
 def _rule_dict(rules: dict[str, tuple[tuple[str, ...], ...]]) -> dict[str, Any]:

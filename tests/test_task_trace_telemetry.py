@@ -318,3 +318,221 @@ def test_avg_rating_none_without_samples(monkeypatch, tmp_path: Path) -> None:
     assert metrics["csat"] is None
     for fb in metrics["feedback_by_target"]:
         assert fb["avg_rating"] is None
+
+
+# ---- 最终收尾：LLM Trace 持久化 / 事务 / 统计去重 ----
+
+def test_trace_evidence_roundtrip_keeps_schema_and_field_lists() -> None:
+    from backend.validators.evidence_validator import EvidenceStore
+
+    store = EvidenceStore()
+    store.add(
+        query="q",
+        rows=[{"gmv": 880, "user_count": 120}],
+        observed_value=880,
+        metric="gmv",
+    )
+    trace = PipelineTrace("schema roundtrip")
+    trace.finish("success")
+    trace_id = trace_repository.save_trace(
+        trace.to_dict(), evidence=store.to_dict(), claims=[]
+    )
+    item = trace_repository.get_trace(trace_id)["evidence"][0]
+    assert item["schema_version"] == 2
+    assert item["field_values"]["gmv"] == 880
+    assert item["field_value_lists"]["gmv"] == [880.0]
+    trace_repository.delete_trace(trace_id)
+
+
+def test_llm_agent_task_trace_is_persisted_and_queryable(monkeypatch) -> None:
+    import json as _json
+    from typing import Any
+
+    from backend.agents.llm_sql_agent import LlmSqlAgent
+    from backend.tools.sql_executor import run_query as _run_sql
+
+    sql = (
+        "SELECT city, SUM(gmv) AS gmv FROM daily_metrics "
+        "GROUP BY city ORDER BY gmv DESC"
+    )
+    top = _run_sql(sql).rows[0]
+    claims = [
+        {
+            "claim_text": f"{top['city']} 的 GMV 最高，为 {top['gmv']}",
+            "evidence_ids": ["EV-001"],
+            "metric": "gmv",
+            "observed_value": top["gmv"],
+            "assertion_type": "fact",
+        }
+    ]
+    final_text = (
+        f"{top['city']} 的 GMV 最高，为 {top['gmv']}。\n"
+        f"```claims\n{_json.dumps(claims, ensure_ascii=False)}\n```"
+    )
+
+    class _Usage:
+        input_tokens = 10
+        output_tokens = 5
+        cache_read_input_tokens = 0
+
+    class _Block:
+        def __init__(self, **kwargs: Any) -> None:
+            self.__dict__.update(kwargs)
+
+    class _Response:
+        def __init__(self, content, stop_reason):
+            self.content = content
+            self.stop_reason = stop_reason
+            self.usage = _Usage()
+
+    class _Messages:
+        def __init__(self, responses):
+            self._responses = responses
+
+        def create(self, **kwargs):
+            return self._responses.pop(0)
+
+    class _Client:
+        def __init__(self, responses):
+            self.messages = _Messages(responses)
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "test-model")
+    agent = LlmSqlAgent()
+    agent.client = _Client(
+        [
+            _Response(
+                [
+                    _Block(
+                        type="tool_use",
+                        id="t1",
+                        name="run_sql",
+                        input={"sql": sql},
+                    )
+                ],
+                "tool_use",
+            ),
+            _Response([_Block(type="text", text=final_text)], "end_turn"),
+        ]
+    )
+    result = api_main._run_tracked(
+        "sql_query", "ask", lambda: agent.answer("哪个城市的 GMV 最高？"), mode="llm",
+        question="哪个城市的 GMV 最高？",
+    )
+    assert result["trace_persisted"] is True
+    task = tasks.get_task(result["task_id"])
+    assert task["status"] == "success"
+    assert task["trace_id"] == result["trace_id"]
+
+    trace = trace_repository.get_trace(task["trace_id"])
+    assert trace is not None
+    names = {step["step_name"] for step in trace["steps"]}
+    assert {"llm_call", "sql_execution", "sql_validation", "evidence_validation", "claim_validation"} <= names
+    assert trace["evidence"]
+    assert trace["meta"]["claims"][0]["claim_verified"] is True
+    trace_repository.delete_trace(task["trace_id"])
+
+
+def test_trace_persist_failure_does_not_flip_completed_task(monkeypatch) -> None:
+    def _boom(*args, **kwargs):
+        raise RuntimeError("trace store down")
+
+    monkeypatch.setattr(trace_repository, "save_trace", _boom)
+    trace = PipelineTrace("trace failure")
+    trace.finish("success")
+    result = api_main._run_tracked(
+        "sql_query",
+        "ask",
+        lambda: {
+            "status": "ok",
+            "answer": "ok",
+            "sql": "SELECT 1",
+            "trace": trace.to_dict(),
+            "reliability": {"overall": "trusted"},
+            "claims": [],
+        },
+        mode="llm",
+        question="q",
+    )
+    assert result["trace_persisted"] is False
+    task = tasks.get_task(result["task_id"])
+    assert task["status"] == "success"
+
+
+def test_report_generation_status_and_evidence_status_are_separate(monkeypatch) -> None:
+    original = reports._validate_report_evidence
+
+    def _needs_review(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result["passed"] = False
+        result["unverified"] = max(1, result.get("unverified", 0))
+        return result
+
+    monkeypatch.setattr(reports, "_validate_report_evidence", _needs_review)
+    report = reports.generate_report("weekly", "gmv", save=False)
+    assert report["generation_status"] == "complete"
+    assert report["evidence_status"] == "needs_review"
+    assert report["meta"]["generation_status"] == "complete"
+    assert report["meta"]["evidence_status"] == "needs_review"
+
+
+def test_report_transaction_failure_marks_task_failed(monkeypatch) -> None:
+    task_id = tasks.start_task("report", "report", mode="report", metric="gmv")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("report insert failed")
+
+    monkeypatch.setattr(reports, "record_report", _boom)
+    with pytest.raises(RuntimeError, match="report insert failed"):
+        reports.generate_report("weekly", "gmv", save=True, task_id=task_id)
+    task = tasks.get_task(task_id)
+    assert task["status"] == "failed"
+    assert "report insert failed" in (task.get("error") or "")
+
+
+def test_telemetry_dedupes_repeated_task_events(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(connection_module, "DB_PATH", tmp_path / "dedupe.db")
+    for _ in range(3):
+        telemetry.record_event(
+            {"event": "task_started", "task_id": "AN-SAME", "module": "ask"}
+        )
+    telemetry.record_event(
+        {"event": "task_completed", "task_id": "AN-SAME", "module": "ask", "duration_ms": 100}
+    )
+    telemetry.record_event(
+        {"event": "task_completed", "task_id": "AN-SAME", "module": "ask", "duration_ms": 200}
+    )
+    metrics = telemetry.product_metrics(days=30)
+    assert metrics["tasks"]["started"] == 1
+    assert metrics["tasks"]["completed"] == 1
+    assert metrics["tasks"]["finished"] == 1
+    assert metrics["avg_task_duration_ms"] == 200
+    assert metrics["feature_usage"] == [{"module": "ask", "tasks": 1}]
+    assert metrics["daily_tasks"] == [
+        {
+            "date": metrics["daily_tasks"][0]["date"],
+            "started": 1,
+            "completed": 1,
+            "failed": 0,
+        }
+    ]
+
+
+def test_telemetry_uses_latest_terminal_event_per_task(monkeypatch, tmp_path: Path) -> None:
+    """同一 task 先 completed 后 failed，只按最后终态计一次。"""
+    monkeypatch.setattr(connection_module, "DB_PATH", tmp_path / "terminal.db")
+    telemetry.record_event({"event": "task_started", "task_id": "AN-T", "module": "ask"})
+    telemetry.record_event(
+        {"event": "task_completed", "task_id": "AN-T", "module": "ask", "duration_ms": 100}
+    )
+    telemetry.record_event(
+        {"event": "task_failed", "task_id": "AN-T", "module": "ask", "duration_ms": 200}
+    )
+    metrics = telemetry.product_metrics(days=30)
+    assert metrics["tasks"]["started"] == 1
+    assert metrics["tasks"]["completed"] == 0
+    assert metrics["tasks"]["failed"] == 1
+    assert metrics["tasks"]["finished"] == 1
+    assert metrics["feature_usage"] == []
+    assert metrics["daily_tasks"][0]["completed"] == 0
+    assert metrics["daily_tasks"][0]["failed"] == 1
