@@ -442,6 +442,7 @@ def validate_sql(
                 columns=(references or {}).get("columns") if references else None,
                 reference_available=references is not None,
                 normalized_sql=normalized,
+                raw_sql=sql,
             )
             payload = binding.to_dict()
             report.metric_bindings.append(payload)

@@ -2,8 +2,9 @@
 
 > 审计时间：2026-12-03
 > 基线：`main` @ `b08c62f`，263 passed（见 `FINAL_AUDIT_BASELINE.md`）
-> 最终：`317 passed, 0 failed, 0 skipped`（见 `FINAL_TEST_REPORT.md`）
-> 本轮新增测试：54 项；原有 263 项全部保留并通过。
+> 最终收尾阶段快照：`317 passed, 0 failed, 0 skipped`（历史，见 `FINAL_TEST_REPORT.md`）
+> 支付过滤语义加固后：339 passed；自连接别名安全加固后（当前最终）：`343 passed, 0 failed, 0 skipped`
+> 本轮新增测试：最终收尾 54 项 + 支付过滤 22 项 + 自连接别名 4 项 = 80 项；原有 263 项全部保留并通过。
 
 ## 1. 结论摘要
 
@@ -42,7 +43,7 @@
 | Token / 成本 | 缓存键不含参数；非法 token 被接受 | P1 | `backend/optimization/cache_manager.py`（既有实现）、`cost_tracker.py` | 参数缓存键测试通过；负值/布尔/NaN token 拒绝 | 原本已有参数键，新增测试验证；token 校验已修复 |
 | A/B | 未下单用户被排除出报告分母；退款/取消/失败口径不统一 | P1 | `backend/experiments/experiment_report.py`、`metric_analysis.py`、`tests/test_benchmark_and_experiments.py` | 非下单用户分母、退款/取消/失败测试通过 | 已修复 |
 | A/B | 重复用户进入多个组；SRM 硬编码 50/50；alpha 未贯穿护栏；基线 0 返回 0% | P1 | `backend/agents/business_ops.py`、`backend/experiments/metric_analysis.py`、`experiment_report.py` | 重复分流拒绝、配置化 SRM、alpha 传递、相对提升 None 测试通过 | 已修复 |
-| CI | 仓库没有 GitHub Actions / 其他 CI 配置 | P1 | 无 | 本地 `pytest -q` 317 passed；无法报告 CI 通过 | 未解决（明确记录，不冒充） |
+| CI | 仓库没有 GitHub Actions / 其他 CI 配置 | P1 | 无 | 本地 `pytest -q` 343 passed；无法报告 CI 通过 | 未解决（明确记录，不冒充） |
 | 文档 | README 测试数、可信度边界、Token/A/B 口径与实际不一致 | P1 | `README.md`、`docs/technical/engineering_hardening.md`、`docs/product/product_evaluation.md`、`docs/interview.md`、`docs/product/PRD_v1.0.md` | 测试数更新为 317；新增边界说明 | 已更新 |
 
 ## 3. 关键设计决策
@@ -121,13 +122,14 @@
 8. **A/B 数据是合成数据**：统计实现和口径已加固，但结论不能外推为真实业务效果；当前主指标不显著，“继续观测”是统计结论。
 9. **成本为演示价格**：`config/model_pricing.json` 是 demo 配置；没有真实供应商账单。Prompt 压缩 token 是字符估算，不是 tokenizer 实测。
 10. **未做真实用户可用性测试**：文档只保留方案与模拟走查，不报告虚构用户数据。
-11. **历史文档仍有 V1 测试数**：`docs/product/roadmap_and_iteration.md` 等版本记录保留当时的 61 项快照；当前口径以 README / 本报告 317 项为准。
+11. **历史文档仍有 V1 测试数**：`docs/product/roadmap_and_iteration.md` 等版本记录保留当时的 61 项快照；当前口径以 README / 本报告 343 项为准（317 为最终收尾阶段历史快照）。
 
 ## 6. 简历描述建议（可直接改写）
 
 > 以下是基于本项目真实实现与测试的建议表述；不要写成真实生产准确率或成本下降。
 
-- **可信度闭环**：为 LLM 数据分析 Agent 设计 Evidence/Claim 校验闭环——Evidence 字段语义绑定、observed/baseline 同证据约束、baseline 显式语义、calculation 数值复现；无字段语义/旧版证据强制 `needs_review`。新增 54 项回归测试，测试总数 263 → 317。
+- **可信度闭环**：为 LLM 数据分析 Agent 设计 Evidence/Claim 校验闭环——Evidence 字段语义绑定、observed/baseline 同证据约束、baseline 显式语义、calculation 数值复现；无字段语义/旧版证据强制 `needs_review`。新增 54 项回归测试，测试总数 263 → 317（最终收尾阶段）。
+- **支付成功过滤语义**：`revenue`/`arpu` 必须在顶层 WHERE 有 `pay_status='success'`；`failed`、`!=`、SELECT/GROUP BY 出现、JOIN ON、CTE/子查询、自连接别名不匹配均不通过；多表按贡献金额字段分别校验。新增 22+4 项测试，测试总数 317 → 343（当前最终）。
 - **指标语义治理**：把 SQL 口径校验拆为字段绑定、公式、综合语义三状态；识别 CTR 分子分母反转、AVG(行级比率)、SQLite 整数除法、营收缺少支付成功过滤等风险，无法确认时返回 unknown 而非 verified。
 - **Agent 执行可追溯**：LLM 最终回答输出结构化 Claim，只允许引用当前任务真实 Evidence ID；Task → Trace → SQL/校验/Evidence → Report 全链路可查，Trace 持久化失败不改变已完成任务状态。
 - **成本与实验口径**：模型调用区分 API 真实 usage / 字符估算 / 缺失，记录 pricing_version 与缓存命中率；A/B 报告以全部分流用户为分母，统一退款/取消/支付失败口径，SRM 按配置比例检查，alpha 贯穿显著性、CI 与护栏。

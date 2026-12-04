@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/python-3.10+-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688)
 ![SQLite](https://img.shields.io/badge/DB-SQLite-003B57)
-![Tests](https://img.shields.io/badge/tests-317%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-343%20passed-brightgreen)
 ![Product](https://img.shields.io/badge/product-9%20pages%20%2F%204%20modules-0f8b8d)
 ![Eval](https://img.shields.io/badge/eval-v1%206%2F6%20%C2%B7%20benchmark%2060-6b4fbb)
 ![V2](https://img.shields.io/badge/V2-reliability%20%2F%20trace%20%2F%20cost%20%2F%20eval-0f8b8d)
@@ -127,7 +127,7 @@ flowchart LR
 
 | 类别 | 内容 |
 |---|---|
-| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、结构化 Claim 校验、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、317 项测试 |
+| ✅ Implemented（已实现） | 9 个页面、NL2SQL v1/v2、结构化 Claim 校验、经营分析、指标中心、统一分析任务号、智能报告（生成状态与证据状态分离）、执行 Trace、成本与缓存观测、60 条 Benchmark、343 项测试 |
 | 🟡 Designed（设计完成，未实现） | **RBAC — Designed**、**Multi-tenancy — Designed**、**Audit logging — Designed**；三类角色与权限矩阵、假设画像、四模块信息架构 |
 | 🔴 Planned（规划） | 真实数据源连接、真实用户可用性测试、字段级权限 / 查询成本治理 / 数据库只读账号 |
 
@@ -568,7 +568,7 @@ docs/
 ├── PRODUCT_EVALUATION.md
 ├── METRICS.md
 └── interview.md
-tests/                         # 317 个测试
+tests/                         # 343 个测试
 main.py                        # uvicorn 入口（端口 8020）
 ```
 
@@ -578,8 +578,10 @@ main.py                        # uvicorn 入口（端口 8020）
 
 ```bash
 pytest -q
-# 317 passed
+# 343 passed
 ```
+
+> 测试数演进（均为本地 `pytest -q` 实测，非 CI）：263（最终收尾基线）→ 317（收尾后支付过滤/语义/Trace 等加固）→ 343（支付成功过滤真实 WHERE 校验 + 自连接别名安全）。历史基线见 `FINAL_AUDIT_BASELINE.md` 与 `FINAL_TEST_REPORT.md`。
 
 覆盖：
 
@@ -598,6 +600,7 @@ pytest -q
 - **Evidence 反例**：GMV 与 user_count 同值不误匹配、GMV 不做 ×100/÷100、baseline 必须有基线语义、旧版证据不冒充可信、重复 Evidence ID 拒绝覆盖、非法结构拒绝
 - **结构化 Claim**：真实 Evidence ID 可验证、虚构 ID / 错误指标 / 缺时间范围 / 缺 metric 不通过、非法 JSON 不崩溃、建议只标记证据关联
 - **指标语义**：字段绑定 / 公式 / 语义三状态分离、CTR 别名方向、AVG(行级比率)、整数除法风险、营收支付成功过滤、未知指标传递
+- **支付过滤语义**：`revenue`/`arpu` 必须在顶层 WHERE 有 `pay_status='success'`；`failed`/`!=`/SELECT/GROUP BY/JOIN ON/CTE/子查询/自连接别名不匹配均不通过；多表按贡献金额字段分别校验
 - **SQL 安全**：CTE / 视图 / 内部表 / 参数绑定 / 函数白名单 / 超时清理 / 连接关闭 / 并发隔离
 - **Trace**：步骤与证据落库、证据上下文与 `schema_version` / `field_value_lists`、LLM task↔trace、失败节点、报告证据链、持久化失败可观测
 - **成本与缓存**：真实 vs 估算 usage、pricing_version、缓存键含参数、缓存失效、上下文裁剪、规则路由

@@ -6,7 +6,8 @@
 ## 1. 审计基线
 
 - 基线测试：120 passed（改造前）。
-- 当前测试：317 passed（含新增 SQL 安全、指标语义、Evidence、结构化 Claim、A/B、Task/Trace/Telemetry、Data Loader 用例）。
+- 当前测试：343 passed（含新增 SQL 安全、指标语义、Evidence、结构化 Claim、A/B、Task/Trace/Telemetry、Data Loader、支付成功过滤真实 WHERE 校验、自连接别名安全用例）。
+  - 263：最终收尾前基线；317：最终收尾阶段历史快照；339：支付过滤语义加固后；343：自连接别名安全加固后。
 - 改造原则：保留现有架构与 API 主契约；修复真实缺陷；新增能力必须接入真实调用链；不以删除测试或放宽断言换取通过。
 
 ## 2. P0 修复
@@ -89,4 +90,4 @@
 - Trace 证据保留 `schema_version` / `field_value_lists`；LLM 任务可通过 task_id 查询完整 Trace。
 - 成本记录新增 `usage_source` / `pricing_version` / `used_default_price`；报告新增 `cache_hit_rate`、真实/估算 usage 分组。
 - A/B 报告用户级分母包含未下单用户；退款/取消/支付失败统一口径；SRM 按配置分流比例；基线为 0 的相对提升返回不可计算。
-- **没有 CI 工作流**；317 项结果为本地 `pytest -q` 实测，不能写成 CI 通过。
+- **没有 CI 工作流**；343 项结果为本地 `pytest -q` 实测，不能写成 CI 通过。

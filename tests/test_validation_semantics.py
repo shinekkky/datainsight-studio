@@ -36,9 +36,9 @@ def setup_module(module) -> None:
         ("ctr", "SELECT SUM(impressions) AS ctr FROM daily_metrics", "mismatch"),
         ("aov", "SELECT SUM(gmv) * 1.0 / SUM(orders) AS aov FROM daily_metrics", "verified"),
         ("aov", "SELECT SUM(gmv) AS aov FROM daily_metrics", "mismatch"),
-        ("arpu", "SELECT SUM(total_amount) * 1.0 / COUNT(DISTINCT user_id) AS arpu FROM orders", "verified"),
+        ("arpu", "SELECT SUM(total_amount) * 1.0 / COUNT(DISTINCT user_id) AS arpu FROM orders WHERE pay_status = 'success'", "verified"),
         ("revenue", "SELECT SUM(gmv) AS revenue FROM daily_metrics", "mismatch"),
-        ("revenue", "SELECT SUM(pay_amount) AS revenue FROM payments", "verified"),
+        ("revenue", "SELECT SUM(pay_amount) AS revenue FROM payments WHERE pay_status = 'success'", "verified"),
         ("retention", "SELECT user_id FROM users", "mismatch"),
         ("retention", "SELECT user_id, order_date FROM user_orders", "verified"),
         ("repurchase_rate", "SELECT user_id FROM users", "mismatch"),
@@ -321,7 +321,8 @@ def test_binding_exposes_field_formula_and_semantic_status() -> None:
 
     # revenue 的字段绑定通过，但没有配置公式规则：公式状态必须独立标记。
     revenue = validate_sql(
-        "SELECT SUM(pay_amount) AS revenue FROM payments", metric_key="revenue"
+        "SELECT SUM(pay_amount) AS revenue FROM payments WHERE pay_status = 'success'",
+        metric_key="revenue",
     ).metric_binding
     assert revenue["field_binding_status"] == "verified"
     assert revenue["formula_status"] == "not_applicable"
@@ -386,3 +387,255 @@ def test_unknown_metric_exposes_independent_unknown_statuses() -> None:
     assert binding["formula_status"] == "unknown"
     assert binding["semantic_status"] == "unknown"
     assert report.semantic_status == "unknown"
+
+
+# ---- 最终修复：支付成功过滤必须验证真实 WHERE 条件 ----
+
+def _revenue_binding(sql: str) -> dict:
+    report = validate_sql(sql, metric_key="revenue")
+    return {"report": report, "binding": report.metric_binding or {}}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT SUM(total_amount) AS revenue FROM orders WHERE pay_status = 'success'",
+        "SELECT SUM(pay_amount) AS revenue FROM payments WHERE pay_status = 'success'",
+        "SELECT SUM(o.total_amount) AS revenue FROM orders o "
+        "WHERE o.pay_status = 'success' AND o.order_status = 'completed'",
+        "SELECT SUM(total_amount) AS revenue FROM orders "
+        "WHERE (pay_status = 'success' AND order_status = 'completed')",
+    ],
+)
+def test_payment_success_filter_is_verified(sql: str) -> None:
+    result = _revenue_binding(sql)
+    assert result["binding"]["field_binding_status"] == "verified"
+    assert result["binding"]["semantic_status"] == "verified"
+    assert result["report"].semantic_status == "verified"
+    assert result["report"].passed is True
+
+
+def test_failed_payment_filter_is_mismatch() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM orders WHERE pay_status = 'failed'"
+    )
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].semantic_status == "mismatch"
+    assert result["report"].passed is False
+
+
+def test_missing_payment_filter_is_mismatch() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM orders"
+    )
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].passed is False
+
+
+def test_pay_status_only_in_select_is_mismatch() -> None:
+    result = _revenue_binding(
+        "SELECT pay_status, SUM(total_amount) AS revenue FROM orders GROUP BY pay_status"
+    )
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].passed is False
+
+
+def test_pay_status_only_in_group_by_is_mismatch() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM orders GROUP BY pay_status"
+    )
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].passed is False
+
+
+def test_not_equal_success_filter_is_mismatch() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM orders WHERE pay_status != 'success'"
+    )
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].passed is False
+
+
+def test_success_or_always_true_is_unknown_not_verified() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM orders "
+        "WHERE pay_status = 'success' OR 1 = 1"
+    )
+    assert result["binding"]["semantic_status"] == "unknown"
+    assert result["report"].semantic_status != "verified"
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "NOT pay_status = 'failed'",
+        "pay_status IN ('success')",
+        "pay_status = 'success' OR pay_status = 'failed'",
+    ],
+)
+def test_complex_payment_conditions_are_unknown(condition: str) -> None:
+    result = _revenue_binding(
+        f"SELECT SUM(total_amount) AS revenue FROM orders WHERE {condition}"
+    )
+    assert result["binding"]["semantic_status"] == "unknown"
+    assert result["report"].semantic_status != "verified"
+
+
+def test_contradictory_payment_conditions_are_mismatch() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM orders "
+        "WHERE pay_status = 'success' AND pay_status = 'failed'"
+    )
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].passed is False
+
+
+def test_payment_filters_are_applied_per_contributing_table() -> None:
+    """订单金额 + 支付流水金额同时参与营收时，两张表都要有成功过滤。"""
+    complete = _revenue_binding(
+        "SELECT SUM(o.total_amount) + SUM(p.pay_amount) AS revenue "
+        "FROM orders o JOIN payments p ON p.order_id = o.order_id "
+        "WHERE o.pay_status = 'success' AND p.pay_status = 'success'"
+    )
+    assert complete["binding"]["semantic_status"] == "verified"
+
+    incomplete = _revenue_binding(
+        "SELECT SUM(o.total_amount) + SUM(p.pay_amount) AS revenue "
+        "FROM orders o JOIN payments p ON p.order_id = o.order_id "
+        "WHERE o.pay_status = 'success'"
+    )
+    assert incomplete["binding"]["semantic_status"] == "unknown"
+    assert incomplete["report"].semantic_status != "verified"
+
+
+def test_join_on_payment_field_does_not_count_as_where_filter() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(o.total_amount) AS revenue FROM orders o "
+        "JOIN payments p ON p.order_id = o.order_id AND p.pay_status = 'success'"
+    )
+    assert result["binding"]["semantic_status"] == "unknown"
+    assert result["report"].semantic_status != "verified"
+
+
+def test_payment_filter_inside_cte_or_subquery_is_unknown() -> None:
+    cte = _revenue_binding(
+        "WITH paid AS (SELECT * FROM orders WHERE pay_status = 'success') "
+        "SELECT SUM(total_amount) AS revenue FROM paid"
+    )
+    assert cte["binding"]["semantic_status"] == "unknown"
+    assert cte["report"].semantic_status != "verified"
+
+    subquery = _revenue_binding(
+        "SELECT SUM(total_amount) AS revenue FROM "
+        "(SELECT * FROM orders WHERE pay_status = 'success') t"
+    )
+    assert subquery["binding"]["semantic_status"] == "unknown"
+    assert subquery["report"].semantic_status != "verified"
+
+
+def test_non_payment_metric_is_not_forced_to_have_payment_filter() -> None:
+    report = validate_sql(
+        "SELECT SUM(gmv) AS gmv FROM daily_metrics", metric_key="gmv"
+    )
+    assert report.metric_binding["field_binding_status"] == "verified"
+    assert report.metric_binding["semantic_status"] == "verified"
+    assert report.passed is True
+
+
+def test_payment_rule_does_not_apply_to_join_only_id_column() -> None:
+    """JOIN 只读了 payments.order_id，没有读金额列，不应强制 payments 支付过滤。"""
+    result = _revenue_binding(
+        "SELECT SUM(o.total_amount) AS revenue FROM orders o "
+        "JOIN payments p ON p.order_id = o.order_id "
+        "WHERE o.pay_status = 'success'"
+    )
+    assert result["binding"]["semantic_status"] == "verified"
+
+
+def test_arpu_requires_payment_success_filter() -> None:
+    report = validate_sql(
+        "SELECT SUM(total_amount) * 1.0 / COUNT(DISTINCT user_id) AS arpu FROM orders",
+        metric_key="arpu",
+    )
+    assert report.metric_binding["semantic_status"] == "mismatch"
+    assert report.passed is False
+
+    ok = validate_sql(
+        "SELECT SUM(total_amount) * 1.0 / COUNT(DISTINCT user_id) AS arpu "
+        "FROM orders WHERE pay_status = 'success'",
+        metric_key="arpu",
+    )
+    assert ok.metric_binding["semantic_status"] == "verified"
+    assert ok.passed is True
+
+
+def test_revenue_field_formula_semantic_statuses_stay_independent() -> None:
+    report = validate_sql(
+        "SELECT SUM(total_amount) AS revenue FROM orders", metric_key="revenue"
+    )
+    binding = report.metric_binding
+    assert binding["field_binding_status"] == "verified"
+    assert binding["formula_status"] == "not_applicable"
+    assert binding["semantic_status"] == "mismatch"
+    assert report.passed is False
+
+
+def test_payment_ledger_revenue_without_filter_is_mismatch() -> None:
+    """payments 本身也可能是失败流水，营收仍需 pay_status='success'。"""
+    result = _revenue_binding(
+        "SELECT SUM(pay_amount) AS revenue FROM payments"
+    )
+    assert result["binding"]["field_binding_status"] == "verified"
+    assert result["binding"]["semantic_status"] == "mismatch"
+    assert result["report"].passed is False
+
+
+# ---- 自连接别名安全：同一张表的多个实例不能互相背书 ----
+
+def test_self_join_filter_on_different_alias_is_unknown() -> None:
+    """金额来自 o1，支付过滤来自 o2：不能因为都映射到 orders 就 verified。"""
+    result = _revenue_binding(
+        "SELECT SUM(o1.total_amount) AS revenue "
+        "FROM orders o1 JOIN orders o2 ON o1.user_id = o2.user_id "
+        "WHERE o2.pay_status = 'success'"
+    )
+    assert result["binding"]["field_binding_status"] == "verified"
+    assert result["binding"]["semantic_status"] == "unknown"
+    assert result["report"].semantic_status != "verified"
+
+
+def test_single_table_alias_payment_filter_is_verified() -> None:
+    result = _revenue_binding(
+        "SELECT SUM(o.total_amount) AS revenue FROM orders o "
+        "WHERE o.pay_status = 'success'"
+    )
+    assert result["binding"]["semantic_status"] == "verified"
+    assert result["report"].passed is True
+
+
+def test_normal_join_between_different_tables_is_verified() -> None:
+    """payments 只用于关联、没有贡献 pay_amount，不应强制 payments 过滤。"""
+    result = _revenue_binding(
+        "SELECT SUM(o.total_amount) AS revenue FROM orders o "
+        "JOIN payments p ON p.order_id = o.order_id "
+        "WHERE o.pay_status = 'success'"
+    )
+    assert result["binding"]["semantic_status"] == "verified"
+    assert result["report"].passed is True
+
+
+def test_two_contributing_tables_keep_independent_payment_filters() -> None:
+    complete = _revenue_binding(
+        "SELECT SUM(o.total_amount) + SUM(p.pay_amount) AS revenue "
+        "FROM orders o JOIN payments p ON p.order_id = o.order_id "
+        "WHERE o.pay_status = 'success' AND p.pay_status = 'success'"
+    )
+    assert complete["binding"]["semantic_status"] == "verified"
+
+    incomplete = _revenue_binding(
+        "SELECT SUM(o.total_amount) + SUM(p.pay_amount) AS revenue "
+        "FROM orders o JOIN payments p ON p.order_id = o.order_id "
+        "WHERE o.pay_status = 'success'"
+    )
+    assert incomplete["binding"]["semantic_status"] == "unknown"
+    assert incomplete["report"].semantic_status != "verified"

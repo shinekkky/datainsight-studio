@@ -196,6 +196,7 @@ def evaluate_metric_binding(
     columns: list[str] | None,
     reference_available: bool,
     normalized_sql: str = "",
+    raw_sql: str | None = None,
 ) -> BindingResult:
     """用「SQLite 实际读取的表/列」校验指标口径。
 
@@ -255,7 +256,11 @@ def evaluate_metric_binding(
         # 字段依赖通过后，再分别做公式与业务过滤校验。
         formula_status, formula_reason = _check_formula(metric_key, normalized_sql)
         filter_status, filter_reason = _check_required_filters(
-            metric_key, sorted(table_set), normalized_sql
+            metric_key,
+            sorted(table_set),
+            sorted(col_set),
+            normalized_sql,
+            raw_sql=raw_sql,
         )
         reasons = [r for r in (formula_reason, filter_reason) if r]
         reason = "SQL 实际读取的字段满足指标口径" + (
@@ -329,11 +334,58 @@ _FORMULA_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "arpu": (("gmv", "total_amount", "pay_amount", "amount"), ("user_id",)),
 }
 
+@dataclass(frozen=True)
+class RequiredFilter:
+    """指标在指定表上必须满足的过滤条件。"""
+
+    table: str
+    column: str
+    allowed_values: tuple[str, ...]
+    trigger_columns: tuple[str, ...]
+    description: str = ""
+
+
 # 指标必须满足的业务过滤条件。缺少时不能把「字段对了」当成「口径对了」。
-_REQUIRED_FILTER_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    # 订单表营收必须限定支付成功；payments 表本身即为支付流水，不强制。
-    "revenue": (("orders",), ("pay_status",)),
+# 依据（backend/analysis/metrics_catalog.py）：
+# - revenue: SUM(payments.pay_amount WHERE pay_status='success')；
+# - arpu:    SUM(orders.total_amount WHERE pay_status='success') / 用户数。
+# trigger_columns 限定“这张表确实为指标贡献了金额字段”时才要求过滤，
+# 避免 JOIN 仅为关联 ID 时被错误强制支付过滤。
+_REQUIRED_FILTER_RULES: dict[str, tuple[RequiredFilter, ...]] = {
+    "revenue": (
+        RequiredFilter(
+            "orders", "pay_status", ("success",), ("total_amount",),
+            "订单营收只统计支付成功订单",
+        ),
+        RequiredFilter(
+            "payments", "pay_status", ("success",), ("pay_amount",),
+            "支付流水营收只统计成功流水",
+        ),
+    ),
+    "arpu": (
+        RequiredFilter(
+            "orders", "pay_status", ("success",), ("total_amount",),
+            "ARPU 分子只统计支付成功金额",
+        ),
+        RequiredFilter(
+            "payments", "pay_status", ("success",), ("pay_amount",),
+            "ARPU 分子只统计成功支付流水",
+        ),
+    ),
 }
+
+_WORD_RE = re.compile(r"[a-z_][a-z0-9_$]*")
+_IDENT = r'(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-z_][\w$]*)'
+_SQL_KEYWORDS = frozenset(
+    {
+        "as", "on", "join", "left", "right", "inner", "outer", "cross",
+        "where", "group", "order", "having", "limit", "offset", "union",
+        "intersect", "except", "from", "using", "natural",
+    }
+)
+_CLAUSE_END_WORDS = frozenset(
+    {"where", "group", "order", "having", "limit", "offset", "union", "intersect", "except"}
+)
 
 
 def _token_present(tokens: tuple[str, ...], text: str) -> bool:
@@ -341,6 +393,413 @@ def _token_present(tokens: tuple[str, ...], text: str) -> bool:
         re.search(rf"(?<![a-z0-9_]){re.escape(t.lower())}(?![a-z0-9_])", text)
         for t in tokens
     )
+
+
+def _mask_literals(sql: str) -> str:
+    """把字符串字面量和注释替换为空格，保留长度与括号结构。"""
+    out = list(sql)
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            for k in range(i, min(j + 1, n)):
+                out[k] = " "
+            i = j + 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i)
+            j = n if j == -1 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            j = sql.find("*/", i + 2)
+            end = n if j == -1 else min(j + 2, n)
+            for k in range(i, end):
+                out[k] = " "
+            i = end
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _depth_zero_text(text: str) -> str:
+    """去掉括号内的子查询内容，只保留当前查询层级。"""
+    chars: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            chars.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            chars.append(" ")
+        elif depth:
+            chars.append(" ")
+        else:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def _top_level_words(masked: str) -> list[tuple[str, int, int]]:
+    lower = masked.lower()
+    words: list[tuple[str, int, int]] = []
+    depth = 0
+    i = 0
+    while i < len(lower):
+        ch = lower[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            match = _WORD_RE.match(lower, i)
+            if match:
+                words.append((match.group(0), match.start(), match.end()))
+                i = match.end()
+                continue
+        i += 1
+    return words
+
+
+def _split_top_level(text: str, masked: str, keyword: str) -> list[str]:
+    lower = masked.lower()
+    depth = 0
+    cuts: list[int] = []
+    i = 0
+    while i < len(lower):
+        ch = lower[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and lower.startswith(keyword, i):
+            before = lower[i - 1] if i else " "
+            after = lower[i + len(keyword)] if i + len(keyword) < len(lower) else " "
+            if not (before.isalnum() or before == "_") and not (
+                after.isalnum() or after == "_"
+            ):
+                cuts.append(i)
+                i += len(keyword)
+                continue
+        i += 1
+    if not cuts:
+        return [text]
+    parts = []
+    start = 0
+    for cut in cuts:
+        parts.append(text[start:cut])
+        start = cut + len(keyword)
+    parts.append(text[start:])
+    return [part.strip() for part in parts]
+
+
+def _has_top_level_or(masked: str) -> bool:
+    return len(_split_top_level(masked, masked, "or")) > 1
+
+
+def _strip_outer_parens(text: str) -> str:
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        masked = _mask_literals(text)
+        depth = 0
+        closes_at_end = False
+        for index, ch in enumerate(masked):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    closes_at_end = index == len(masked) - 1
+                    break
+        if not closes_at_end:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _normalize_ident(value: str | None) -> str | None:
+    if not value:
+        return None
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in '"`':
+        value = value[1:-1]
+    elif len(value) >= 2 and value[0] == "[" and value[-1] == "]":
+        value = value[1:-1]
+    return value.lower()
+
+
+@dataclass(frozen=True)
+class _Equality:
+    column: str
+    value: str
+    qualifier: str | None
+
+
+def _parse_equality(term: str) -> _Equality | None:
+    patterns = (
+        rf"\s*(?:(?P<q>{_IDENT})\s*\.\s*)?(?P<col>{_IDENT})\s*=\s*'(?P<val>[^']*)'\s*",
+        rf"\s*'(?P<val>[^']*)'\s*=\s*(?:(?P<q>{_IDENT})\s*\.\s*)?(?P<col>{_IDENT})\s*",
+    )
+    for pattern in patterns:
+        match = re.fullmatch(pattern, term, re.IGNORECASE)
+        if match:
+            return _Equality(
+                column=_normalize_ident(match.group("col")) or "",
+                value=match.group("val"),
+                qualifier=_normalize_ident(match.group("q")),
+            )
+    return None
+
+
+def _parse_inequality(term: str) -> tuple[str, str, str, str | None] | None:
+    match = re.fullmatch(
+        rf"\s*(?:(?P<q>{_IDENT})\s*\.\s*)?(?P<col>{_IDENT})\s*(?P<op>!=|<>)\s*"
+        rf"'(?P<val>[^']*)'\s*",
+        term,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    return (
+        _normalize_ident(match.group("col")) or "",
+        match.group("op"),
+        match.group("val"),
+        _normalize_ident(match.group("q")),
+    )
+
+
+def _parse_table_refs(
+    from_text: str,
+) -> tuple[set[str], dict[str, str], list[tuple[str, str]]]:
+    """解析顶层 FROM/JOIN 表引用。
+
+    返回 (表名集合, 别名→表名, 实例列表[(表名, 实例别名)])。
+    实例列表保留同一张表的多个别名，避免自连接时丢失区分能力。
+    """
+    tables: set[str] = set()
+    aliases: dict[str, str] = {}
+    instances: list[tuple[str, str]] = []
+    pattern = re.compile(
+        rf"(?:\bfrom\b|\bjoin\b|,)\s+"
+        rf"([`\"\[]?[a-z_][\w$]*[`\"\]]?)"
+        rf"(?:\s+(?:as\s+)?([a-z_][\w$]*))?",
+        re.IGNORECASE,
+    )
+    for match in pattern.finditer(from_text):
+        table = _normalize_ident(match.group(1))
+        alias = _normalize_ident(match.group(2))
+        if not table:
+            continue
+        if alias in _SQL_KEYWORDS:
+            alias = None
+        tables.add(table)
+        instance_alias = alias or table
+        instances.append((table, instance_alias))
+        if alias:
+            aliases[alias] = table
+        aliases.setdefault(table, table)
+    return tables, aliases, instances
+
+
+def _contains_column(text: str, column: str) -> bool:
+    return bool(
+        re.search(
+            rf"(?<![a-z0-9_]){re.escape(column.lower())}(?![a-z0-9_])",
+            text.lower(),
+        )
+    )
+
+
+def _analyze_condition(
+    term: str,
+    *,
+    column: str,
+    allowed_values: tuple[str, ...],
+    target_table: str,
+    top_tables: set[str],
+    aliases: dict[str, str],
+) -> tuple[str, str]:
+    """分析一个 AND 分支；只接受能证明「所有结果都满足」的简单等值条件。"""
+    term = _strip_outer_parens(term)
+    masked = _mask_literals(term)
+    if _has_top_level_or(masked):
+        return "unknown", "包含无法证明的 OR 条件"
+    parts = _split_top_level(term, masked, "and")
+    if len(parts) > 1:
+        results = [
+            _analyze_condition(
+                part,
+                column=column,
+                allowed_values=allowed_values,
+                target_table=target_table,
+                top_tables=top_tables,
+                aliases=aliases,
+            )
+            for part in parts
+        ]
+        if any(status == "mismatch" for status, _ in results):
+            return "mismatch", "存在与支付成功相矛盾的过滤条件"
+        if any(status == "verified" for status, _ in results):
+            return "verified", "存在明确的支付成功等值条件"
+        if any(status == "unknown" for status, _ in results):
+            return "unknown", "过滤条件复杂，无法证明所有结果都满足支付成功"
+        return "none", ""
+
+    equality = _parse_equality(term)
+    if equality and equality.column == column:
+        if equality.value not in allowed_values:
+            return "mismatch", f"过滤值为 {equality.value!r}，不是支付成功值"
+        if equality.qualifier:
+            if aliases.get(equality.qualifier, equality.qualifier) != target_table:
+                return "unknown", "支付过滤字段不属于目标表"
+            return "verified", "目标表存在明确的支付成功等值条件"
+        if len(top_tables) == 1 and target_table in top_tables:
+            return "verified", "目标表存在明确的支付成功等值条件"
+        return "unknown", "多表查询下未限定支付过滤字段所属表"
+
+    if _contains_column(term, column):
+        inequality = _parse_inequality(term)
+        if inequality and inequality[0] == column:
+            _, operator, value, qualifier = inequality
+            if qualifier and aliases.get(qualifier, qualifier) != target_table:
+                return "unknown", "支付过滤字段不属于目标表"
+            if operator in ("!=", "<>") and value in allowed_values:
+                return "mismatch", "过滤条件排除了支付成功值"
+            return "unknown", "存在支付状态过滤，但无法证明所有结果都成功"
+        return "unknown", "支付状态条件复杂，无法可靠证明"
+
+    return "none", ""
+
+
+def _check_one_required_filter(
+    rule: RequiredFilter, raw_sql: str
+) -> tuple[str, str]:
+    masked = _mask_literals(raw_sql)
+    words = _top_level_words(masked)
+    if any(word in {"union", "intersect", "except"} for word, _, _ in words):
+        return "unknown", "包含 UNION/INTERSECT/EXCEPT，无法证明过滤作用于所有分支"
+
+    from_pos = next((start for word, start, _ in words if word == "from"), None)
+    if from_pos is None:
+        return "unknown", "无法定位 FROM 子句"
+    from_end = next(
+        (
+            start
+            for word, start, _ in words
+            if start > from_pos and word in _CLAUSE_END_WORDS
+        ),
+        len(raw_sql),
+    )
+    raw_from = raw_sql[from_pos + 4 : from_end]
+    from_depth_zero = _depth_zero_text(raw_from)
+    if not _contains_column(from_depth_zero, rule.table):
+        return "unknown", "目标表位于子查询/CTE，无法证明过滤条件作用于目标表"
+
+    top_tables, aliases, instances = _parse_table_refs("FROM " + from_depth_zero)
+    if rule.table not in top_tables:
+        return "unknown", "无法确认目标表在顶层查询中"
+
+    # 自连接等场景下，同一张表可能有多个实例。字段绑定只知道“读过 orders”，
+    # 无法证明金额字段与支付过滤来自同一个别名，因此保守降级为 unknown。
+    target_instances = [alias for table, alias in instances if table == rule.table]
+    if len(target_instances) > 1:
+        return (
+            "unknown",
+            f"目标表 {rule.table} 在顶层查询中出现多个实例"
+            f"（{', '.join(target_instances)}），无法证明金额字段与支付过滤属于同一实例",
+        )
+
+    where_pos = next(
+        (start for word, start, _ in words if word == "where" and start > from_pos),
+        None,
+    )
+    if where_pos is None:
+        if _contains_column(from_depth_zero, rule.column):
+            return "unknown", "支付字段只出现在 JOIN ON，不能证明过滤作用于目标表"
+        return "mismatch", f"缺少 WHERE {rule.column} 成功过滤"
+    where_end = next(
+        (
+            start
+            for word, start, _ in words
+            if start > where_pos and word in _CLAUSE_END_WORDS
+        ),
+        len(raw_sql),
+    )
+    raw_where = raw_sql[where_pos + 5 : where_end]
+
+    status, reason = _analyze_condition(
+        raw_where,
+        column=rule.column,
+        allowed_values=rule.allowed_values,
+        target_table=rule.table,
+        top_tables=top_tables,
+        aliases=aliases,
+    )
+    if status == "verified":
+        return "verified", reason
+    if status == "mismatch":
+        return "mismatch", reason
+    if status == "unknown":
+        return "unknown", reason
+
+    # WHERE 中没有目标过滤字段：JOIN ON 里的字段不能证明过滤作用于目标记录。
+    if _contains_column(from_depth_zero, rule.column):
+        return "unknown", "支付字段只出现在 JOIN ON，不能证明过滤作用于目标表"
+    return "mismatch", f"缺少 WHERE {rule.column} 成功过滤"
+
+
+def _check_required_filters(
+    metric_key: str,
+    tables: list[str] | None,
+    columns: list[str] | None,
+    normalized_sql: str,
+    *,
+    raw_sql: str | None = None,
+) -> tuple[str, str]:
+    rules = _REQUIRED_FILTER_RULES.get(metric_key)
+    if not rules:
+        return "not_applicable", ""
+    table_set = {t.lower() for t in (tables or [])}
+    column_set = {c.lower() for c in (columns or [])}
+    applicable = [
+        rule
+        for rule in rules
+        if rule.table in table_set
+        and any(column in column_set for column in rule.trigger_columns)
+    ]
+    if not applicable:
+        return "not_applicable", ""
+    if not raw_sql:
+        return "unknown", "缺少未掩码 SQL，无法验证支付成功过滤值"
+
+    results: list[tuple[str, str]] = []
+    for rule in applicable:
+        status, reason = _check_one_required_filter(rule, raw_sql)
+        if status != "not_applicable":
+            results.append((status, f"{rule.table}: {reason}"))
+    if not results:
+        return "not_applicable", ""
+    if any(status == "mismatch" for status, _ in results):
+        return "mismatch", "；".join(reason for _, reason in results)
+    if any(status == "unknown" for status, _ in results):
+        return "unknown", "；".join(reason for _, reason in results)
+    return "verified", "；".join(reason for _, reason in results)
 
 
 def _top_level_select_items(sql: str) -> list[str]:
@@ -404,24 +863,6 @@ def _has_float_promotion(text: str) -> bool:
 
 def _has_zero_guard(text: str) -> bool:
     return bool(re.search(r"\bnullif\s*\(", text) or re.search(r"\bcase\b", text))
-
-
-def _check_required_filters(
-    metric_key: str, tables: list[str] | None, normalized_sql: str
-) -> tuple[str, str]:
-    rule = _REQUIRED_FILTER_RULES.get(metric_key)
-    if not rule:
-        return "not_applicable", ""
-    table_tokens, filter_tokens = rule
-    table_set = {t.lower() for t in (tables or [])}
-    if not any(token in table_set for token in table_tokens):
-        return "not_applicable", ""
-    if not _token_present(filter_tokens, normalized_sql):
-        return (
-            "mismatch",
-            f"指标「{metric_key}」要求过滤 {'/'.join(filter_tokens)}，但 SQL 未包含该条件",
-        )
-    return "verified", "必要业务过滤条件存在"
 
 
 def _check_formula(metric_key: str, normalized_sql: str) -> tuple[str, str]:
